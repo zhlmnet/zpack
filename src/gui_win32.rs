@@ -5,6 +5,7 @@ use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -13,20 +14,22 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, MAX_PATH, POINT, REC
 use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows_sys::Win32::Graphics::Gdi::{
     CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, FillRect, InvalidateRect,
-    RoundRect, SelectObject, SetBkColor, SetBkMode, SetTextColor, DEFAULT_CHARSET, DEFAULT_PITCH,
-    DT_CENTER, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, HBRUSH, HDC,
-    HFONT, PS_SOLID, TRANSPARENT,
+    RoundRect, SelectObject, SetBkColor, SetBkMode, SetTextColor, UpdateWindow, DEFAULT_CHARSET,
+    DEFAULT_PITCH, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_RIGHT, DT_SINGLELINE, DT_VCENTER,
+    FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, HBRUSH, HDC, HFONT, PS_SOLID, TRANSPARENT,
 };
 use windows_sys::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{
-    InitCommonControlsEx, SetWindowTheme, DRAWITEMSTRUCT, ICC_LISTVIEW_CLASSES,
-    ICC_PROGRESS_CLASS, INITCOMMONCONTROLSEX, LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT,
-    LVCFMT_RIGHT, LVCOLUMNW, LVIF_TEXT, LVITEMW, LVM_DELETEALLITEMS, LVM_INSERTCOLUMNW,
-    LVM_INSERTITEMW, LVM_SETBKCOLOR, LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE,
-    LVM_SETITEMTEXTW, LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR, LVS_EX_DOUBLEBUFFER,
-    LVS_EX_FULLROWSELECT, LVS_REPORT, LVS_SHOWSELALWAYS, ODS_SELECTED, PBM_SETMARQUEE,
-    PBM_SETPOS, PBM_SETRANGE32, PBS_MARQUEE, PBS_SMOOTH, PROGRESS_CLASSW, WC_LISTVIEWW,
+    InitCommonControlsEx, SetWindowTheme, CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDRF_NOTIFYITEMDRAW,
+    CDRF_SKIPDEFAULT, DRAWITEMSTRUCT, HDF_RIGHT, HDI_FORMAT, HDI_TEXT, HDITEMW, HDM_GETITEMW,
+    ICC_LISTVIEW_CLASSES, ICC_PROGRESS_CLASS, INITCOMMONCONTROLSEX, LVCF_FMT, LVCF_TEXT,
+    LVCF_WIDTH, LVCFMT_LEFT, LVCFMT_RIGHT, LVCOLUMNW, LVIF_TEXT, LVITEMW, LVM_DELETEALLITEMS,
+    LVM_GETHEADER, LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETBKCOLOR, LVM_SETCOLUMNWIDTH,
+    LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMTEXTW, LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR,
+    LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_REPORT, LVS_SHOWSELALWAYS, NMCUSTOMDRAW,
+    NMHDR, NM_CUSTOMDRAW, ODS_SELECTED, PBM_SETMARQUEE, PBM_SETPOS, PBM_SETRANGE32, PBS_MARQUEE,
+    PBS_SMOOTH, PROGRESS_CLASSW, WC_LISTVIEWW,
 };
 use windows_sys::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, GetSaveFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST,
@@ -98,14 +101,107 @@ pub(crate) fn to_wide(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(Some(0)).collect()
 }
 
+static ORIG_LV_PROC: AtomicUsize = AtomicUsize::new(0);
+static LV_HDR_HWND: AtomicUsize = AtomicUsize::new(0);
+static HDR_FONT: AtomicUsize = AtomicUsize::new(0);
+
 pub(crate) unsafe fn enable_dark_titlebar(hwnd: HWND) {
     let dark: i32 = 1;
-    let _ = DwmSetWindowAttribute(
+    let hr = DwmSetWindowAttribute(
         hwnd,
         DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
         &dark as *const i32 as *const _,
         std::mem::size_of::<i32>() as u32,
     );
+    if hr != 0 {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            19,
+            &dark as *const i32 as *const _,
+            std::mem::size_of::<i32>() as u32,
+        );
+    }
+}
+
+unsafe extern "system" fn lv_subclass_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_NOTIFY && lp != 0 {
+        let nm = &*(lp as *const NMHDR);
+        if nm.hwndFrom as usize == LV_HDR_HWND.load(Ordering::Relaxed) && nm.code == NM_CUSTOMDRAW {
+            let cd = &*(lp as *const NMCUSTOMDRAW);
+            match cd.dwDrawStage {
+                CDDS_PREPAINT => {
+                    let mut full_rc: RECT = std::mem::zeroed();
+                    GetClientRect(nm.hwndFrom, &mut full_rc);
+                    let br = CreateSolidBrush(COL_HEADER);
+                    FillRect(cd.hdc, &full_rc, br);
+                    DeleteObject(br);
+                    let br_div = CreateSolidBrush(COL_DIVIDER);
+                    let bot = RECT { left: full_rc.left, top: full_rc.bottom - 1, right: full_rc.right, bottom: full_rc.bottom };
+                    FillRect(cd.hdc, &bot, br_div);
+                    DeleteObject(br_div);
+                    return CDRF_NOTIFYITEMDRAW as LRESULT;
+                }
+                CDDS_ITEMPREPAINT => {
+                    let br = CreateSolidBrush(COL_HEADER);
+                    FillRect(cd.hdc, &cd.rc, br);
+                    DeleteObject(br);
+                    let br_div = CreateSolidBrush(COL_DIVIDER);
+                    let bot = RECT { left: cd.rc.left, top: cd.rc.bottom - 1, right: cd.rc.right, bottom: cd.rc.bottom };
+                    let sep = RECT { left: cd.rc.right - 1, top: cd.rc.top + 5, right: cd.rc.right, bottom: cd.rc.bottom - 5 };
+                    FillRect(cd.hdc, &bot, br_div);
+                    FillRect(cd.hdc, &sep, br_div);
+                    DeleteObject(br_div);
+
+                    let mut buf = [0u16; 128];
+                    let mut hdi: HDITEMW = std::mem::zeroed();
+                    hdi.mask = HDI_TEXT | HDI_FORMAT;
+                    hdi.pszText = buf.as_mut_ptr();
+                    hdi.cchTextMax = buf.len() as i32;
+                    if SendMessageW(nm.hwndFrom, HDM_GETITEMW, cd.dwItemSpec, &mut hdi as *mut _ as LPARAM) != 0 {
+                        let len = buf.iter().position(|&c| c == 0).unwrap_or(0) as i32;
+                        let font = HDR_FONT.load(Ordering::Relaxed) as HFONT;
+                        let old_f = if !font.is_null() { SelectObject(cd.hdc, font) } else { null_mut() };
+                        SetBkMode(cd.hdc, TRANSPARENT as i32);
+                        SetTextColor(cd.hdc, COL_MUTED);
+                        let mut trc = RECT {
+                            left: cd.rc.left + 8,
+                            top: cd.rc.top,
+                            right: cd.rc.right - 8,
+                            bottom: cd.rc.bottom,
+                        };
+                        let align = if (hdi.fmt & HDF_RIGHT) != 0 { DT_RIGHT } else { DT_LEFT };
+                        DrawTextW(cd.hdc, buf.as_ptr(), len, &mut trc, align | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                        if !old_f.is_null() { SelectObject(cd.hdc, old_f); }
+                    }
+                    return CDRF_SKIPDEFAULT as LRESULT;
+                }
+                _ => {}
+            }
+        }
+    }
+    let orig = ORIG_LV_PROC.load(Ordering::Relaxed);
+    if orig != 0 {
+        let proc_fn: WNDPROC = std::mem::transmute::<usize, WNDPROC>(orig);
+        CallWindowProcW(proc_fn, hwnd, msg, wp, lp)
+    } else {
+        DefWindowProcW(hwnd, msg, wp, lp)
+    }
+}
+
+unsafe fn layout_children(hwnd: HWND, st: &AppState) {
+    let mut rc: RECT = std::mem::zeroed();
+    GetClientRect(hwnd, &mut rc);
+    let w = rc.right - rc.left;
+    let h = rc.bottom - rc.top;
+    let lv_w = (w - 24).max(120);
+    let lv_h = (h - 106).max(100);
+    MoveWindow(st.lv, 12, 66, lv_w, lv_h, 1);
+    let prog_w = 180;
+    let foot_y = (h - 32).max(60);
+    MoveWindow(st.status, 8, foot_y + 4, (w - prog_w - 28).max(120), 24, 1);
+    MoveWindow(st.prog, (w - prog_w - 12).max(130), foot_y + 7, prog_w, 18, 1);
+    let name_w = (lv_w - 390).max(200);
+    SendMessageW(st.lv, LVM_SETCOLUMNWIDTH, 0, name_w as LPARAM);
 }
 
 pub(crate) unsafe fn msg_box(owner: HWND, title: &str, text: &str, is_err: bool) {
@@ -430,17 +526,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         WM_SIZE if !st_ptr.is_null() => {
             let st = &*st_ptr;
-            let w = (lp & 0xFFFF) as i32;
-            let h = ((lp >> 16) & 0xFFFF) as i32;
-            let lv_w = (w - 24).max(120);
-            let lv_h = (h - 104).max(100);
-            MoveWindow(st.lv, 12, 66, lv_w, lv_h, 1);
-            let prog_w = 180;
-            let foot_y = (h - 32).max(60);
-            MoveWindow(st.status, 0, foot_y, (w - prog_w - 16).max(120), 32, 1);
-            MoveWindow(st.prog, (w - prog_w - 10).max(130), foot_y + 7, prog_w, 18, 1);
-            let name_w = (lv_w - 390).max(200);
-            SendMessageW(st.lv, LVM_SETCOLUMNWIDTH, 0, name_w as LPARAM);
+            layout_children(hwnd, st);
             InvalidateRect(hwnd, null(), 1);
             0
         }
@@ -640,7 +726,7 @@ pub fn run(initial: Option<PathBuf>) {
             0,
             cls_name.as_ptr(),
             title.as_ptr(),
-            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            WS_OVERLAPPEDWINDOW,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             920,
@@ -732,13 +818,21 @@ pub fn run(initial: Option<PathBuf>) {
             SendMessageW(lv, LVM_INSERTCOLUMNW, i, &col as *const _ as LPARAM);
         }
 
+        let hdr = SendMessageW(lv, LVM_GETHEADER, 0, 0) as HWND;
+        if !hdr.is_null() {
+            LV_HDR_HWND.store(hdr as usize, Ordering::Relaxed);
+            HDR_FONT.store(font_bold as usize, Ordering::Relaxed);
+            let orig = SetWindowLongPtrW(lv, GWLP_WNDPROC, lv_subclass_proc as usize as isize);
+            ORIG_LV_PROC.store(orig as usize, Ordering::Relaxed);
+        }
+
         let st_cls = to_wide("STATIC");
         let status = CreateWindowExW(
             0,
             st_cls.as_ptr(),
             null(),
             WS_CHILD | WS_VISIBLE | 0x0200 | 0x000C | 0x8000,
-            0, 514, 720, 32, hwnd, ID_STATUS as _, hinst, null(),
+            8, 500, 700, 24, hwnd, ID_STATUS as _, hinst, null(),
         );
         SendMessageW(status, WM_SETFONT, font_ui as WPARAM, 1);
         set_status(status, s.status_ready);
@@ -748,7 +842,7 @@ pub fn run(initial: Option<PathBuf>) {
             PROGRESS_CLASSW,
             null(),
             WS_CHILD | PBS_SMOOTH,
-            730, 521, 180, 18, hwnd, ID_PROG as _, hinst, null(),
+            720, 503, 180, 18, hwnd, ID_PROG as _, hinst, null(),
         );
         SendMessageW(prog, PBM_SETRANGE32, 0, 1000);
 
@@ -759,6 +853,10 @@ pub fn run(initial: Option<PathBuf>) {
         });
         let st_ptr = Box::into_raw(state);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, st_ptr as isize);
+        layout_children(hwnd, &*st_ptr);
+        ShowWindow(hwnd, SW_SHOW);
+        SetWindowPos(hwnd, null_mut(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+        UpdateWindow(hwnd);
 
         if let Some(p) = initial {
             spawn_open(hwnd, &mut *st_ptr, p);

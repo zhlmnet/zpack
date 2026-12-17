@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateFontW, CreateSolidBrush, DeleteObject, SetBkColor, SetTextColor, DEFAULT_CHARSET,
-    DEFAULT_PITCH, FF_DONTCARE, FW_NORMAL, HBRUSH, HDC, HFONT,
+    CreateFontW, CreateSolidBrush, DeleteObject, SetBkColor, SetTextColor, UpdateWindow,
+    DEFAULT_CHARSET, DEFAULT_PITCH, FF_DONTCARE, FW_NORMAL, HBRUSH, HDC, HFONT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::{
@@ -282,7 +282,7 @@ where
             WS_EX_TOPMOST,
             cls.as_ptr(),
             tw.as_ptr(),
-            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
             x, y, win_w, win_h, null_mut(), null_mut(), hinst, null(),
         );
         enable_dark_titlebar(hwnd);
@@ -312,6 +312,8 @@ where
         let mut state = Box::new(ProgState { label, bar, br_bg, marquee: false, rx, result: None });
         let st_ptr: *mut ProgState = &mut *state;
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, st_ptr as isize);
+        ShowWindow(hwnd, SW_SHOW);
+        UpdateWindow(hwnd);
 
         let hwnd_val = hwnd as isize;
         thread::spawn(move || {
