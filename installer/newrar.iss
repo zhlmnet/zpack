@@ -9,6 +9,7 @@ OutputBaseFilename=NewRAR-InnoSetup-0.2.0
 Compression=lzma2/ultra64
 SolidCompression=yes
 ArchitecturesInstallIn64BitMode=x64compatible
+SetupIconFile=..\assets\newrar.ico
 UninstallDisplayIcon={app}\newrar.exe
 
 [Files]

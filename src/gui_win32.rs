@@ -327,7 +327,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                         set_status(st.status, "请先打开一个归档文件");
                         return 0;
                     };
-                    let dest = arch.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
+                    let parent = arch.parent().unwrap_or_else(|| Path::new("."));
+                    let dest = archive::smart_extract_dir(&arch, parent);
                     spawn_extract(hwnd, st, arch, dest);
                 }
                 ID_BTN_TEST => {
@@ -439,7 +440,10 @@ pub fn run(initial: Option<PathBuf>) {
             cbClsExtra: 0,
             cbWndExtra: 0,
             hInstance: hinst,
-            hIcon: LoadIconW(null_mut(), IDI_APPLICATION),
+            hIcon: {
+                let ic = LoadIconW(hinst, 1 as *const u16);
+                if ic.is_null() { LoadIconW(null_mut(), IDI_APPLICATION) } else { ic }
+            },
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
             hbrBackground: (COLOR_BTNFACE + 1) as _,
             lpszMenuName: null(),

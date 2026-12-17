@@ -188,6 +188,44 @@ fn list_tar<R: Read>(r: R) -> io::Result<Vec<EntryInfo>> {
     Ok(res)
 }
 
+pub fn archive_stem(p: &Path) -> String {
+    let name = p
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "archive".into());
+    if name.to_ascii_lowercase().ends_with(".tar.gz") {
+        name[..name.len() - 7].to_string()
+    } else {
+        p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or(name)
+    }
+}
+
+/// Smart "Extract Here": if archive contains multiple files and has no single wrapping
+/// top-level folder, automatically extract into `<base_dir>/<archive_stem>`.
+pub fn smart_extract_dir(archive: &Path, base_dir: &Path) -> PathBuf {
+    let Ok(entries) = list(archive) else {
+        return base_dir.to_path_buf();
+    };
+    if entries.len() <= 1 {
+        return base_dir.to_path_buf();
+    }
+    let mut common_root: Option<String> = None;
+    for e in &entries {
+        let rel = sanitize_rel_path(Path::new(&e.name));
+        let mut parts = rel.split('/');
+        let Some(first) = parts.next() else { continue; };
+        if parts.next().is_none() {
+            return base_dir.join(archive_stem(archive));
+        }
+        match &common_root {
+            None => common_root = Some(first.to_string()),
+            Some(r) if r != first => return base_dir.join(archive_stem(archive)),
+            _ => {}
+        }
+    }
+    base_dir.to_path_buf()
+}
+
 pub fn extract(archive: &Path, dest: &Path, flat: bool, test_only: bool) -> io::Result<Stats> {
     extract_with_progress(archive, dest, flat, test_only, &mut |_, _, _| {})
 }
