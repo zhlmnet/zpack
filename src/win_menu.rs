@@ -289,12 +289,12 @@ where
                 if last.elapsed() >= Duration::from_millis(30) || (total > 0 && done >= total) {
                     last = Instant::now();
                     let _ = tx.send(ProgMsg::Progress(done, total, name.to_string()));
-                    unsafe { PostMessageW(hwnd_val as HWND, WM_PROG_UPDATE, 0, 0); }
+                    PostMessageW(hwnd_val as HWND, WM_PROG_UPDATE, 0, 0);
                 }
             };
             let res = work(&mut cb);
             let _ = tx.send(ProgMsg::Done(res));
-            unsafe { PostMessageW(hwnd_val as HWND, WM_PROG_UPDATE, 0, 0); }
+            PostMessageW(hwnd_val as HWND, WM_PROG_UPDATE, 0, 0);
         });
 
         let mut msg: MSG = std::mem::zeroed();
