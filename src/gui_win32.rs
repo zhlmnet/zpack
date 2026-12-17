@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, MAX_PATH, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, FillRect, RoundRect,
-    SelectObject, SetBkColor, SetBkMode, SetTextColor, DEFAULT_CHARSET, DEFAULT_PITCH,
+    CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, FillRect, InvalidateRect,
+    RoundRect, SelectObject, SetBkColor, SetBkMode, SetTextColor, DEFAULT_CHARSET, DEFAULT_PITCH,
     DT_CENTER, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, HBRUSH, HDC,
     HFONT, PS_SOLID, TRANSPARENT,
 };
