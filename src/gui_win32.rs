@@ -5,8 +5,9 @@ use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -92,6 +93,7 @@ struct AppState {
     br_bg: HBRUSH,
     br_header: HBRUSH,
     marquee: bool,
+    cancel: Arc<AtomicBool>,
     current_archive: Option<PathBuf>,
     tx: Sender<WorkerMsg>,
     rx: Receiver<WorkerMsg>,
@@ -401,14 +403,18 @@ unsafe fn selected_ext(combo: HWND) -> &'static str {
     }
 }
 
-fn make_progress_cb(tx: Sender<WorkerMsg>, hwnd_val: isize) -> impl FnMut(u64, u64, &str) {
+fn make_progress_cb(tx: Sender<WorkerMsg>, hwnd_val: isize, cancel: Arc<AtomicBool>) -> impl FnMut(u64, u64, &str) -> bool {
     let mut last = Instant::now() - Duration::from_millis(100);
-    move |done: u64, total: u64, name: &str| {
+    move |done: u64, total: u64, name: &str| -> bool {
+        if cancel.load(Ordering::Relaxed) {
+            return false;
+        }
         if last.elapsed() >= Duration::from_millis(30) || (total > 0 && done >= total) {
             last = Instant::now();
             let _ = tx.send(WorkerMsg::Progress(done, total, name.to_string()));
             unsafe { PostMessageW(hwnd_val as HWND, WM_WORKER_DONE, 0, 0); }
         }
+        true
     }
 }
 
@@ -428,12 +434,14 @@ unsafe fn spawn_pack(hwnd: HWND, st: &mut AppState, inputs: Vec<PathBuf>) {
     let s = tr();
     let ext = selected_ext(st.combo);
     let Some(out_arch) = pick_save_archive(hwnd, ext) else { return; };
+    st.cancel.store(false, Ordering::Relaxed);
     set_status(st.status, &format!("{} {} ...", s.status_packing, out_arch.display()));
     show_prog(st, true);
     let tx = st.tx.clone();
+    let cancel = st.cancel.clone();
     let hwnd_val = hwnd as isize;
     thread::spawn(move || {
-        let mut cb = make_progress_cb(tx.clone(), hwnd_val);
+        let mut cb = make_progress_cb(tx.clone(), hwnd_val, cancel);
         let msg = match archive::compress_with_progress(&out_arch, &inputs, false, &mut cb) {
             Ok(res) => (
                 format!("{}: {} {} ({} -> {})", s.msg_pack_ok, res.files, s.files_unit, fmt_size(res.orig_bytes), fmt_size(res.packed_bytes)),
@@ -448,12 +456,14 @@ unsafe fn spawn_pack(hwnd: HWND, st: &mut AppState, inputs: Vec<PathBuf>) {
 
 unsafe fn spawn_extract(hwnd: HWND, st: &mut AppState, arch: PathBuf, dest: PathBuf) {
     let s = tr();
+    st.cancel.store(false, Ordering::Relaxed);
     set_status(st.status, &format!("{} {} ...", s.status_extracting, dest.display()));
     show_prog(st, true);
     let tx = st.tx.clone();
+    let cancel = st.cancel.clone();
     let hwnd_val = hwnd as isize;
     thread::spawn(move || {
-        let mut cb = make_progress_cb(tx.clone(), hwnd_val);
+        let mut cb = make_progress_cb(tx.clone(), hwnd_val, cancel);
         let res = match archive::extract_with_progress(&arch, &dest, false, false, &mut cb) {
             Ok(res) => format!("{}: {} {} ({})", s.msg_extract_ok, res.files, s.files_unit, fmt_size(res.orig_bytes)),
             Err(e) => format!("{}: {e}", s.msg_extract_err),
@@ -573,12 +583,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                         set_status(st.status, s.status_open_first);
                         return 0;
                     };
+                    st.cancel.store(false, Ordering::Relaxed);
                     set_status(st.status, s.status_testing);
                     show_prog(st, true);
                     let tx = st.tx.clone();
+                    let cancel = st.cancel.clone();
                     let hwnd_val = hwnd as isize;
                     thread::spawn(move || {
-                        let mut cb = make_progress_cb(tx.clone(), hwnd_val);
+                        let mut cb = make_progress_cb(tx.clone(), hwnd_val, cancel);
                         let res = match archive::extract_with_progress(&arch, Path::new("."), false, true, &mut cb) {
                             Ok(res) => format!("{} ({} {}, {})", s.msg_test_ok, res.files, s.files_unit, fmt_size(res.orig_bytes)),
                             Err(e) => format!("{}: {e}", s.msg_test_err),
@@ -677,6 +689,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_DESTROY => {
             if !st_ptr.is_null() {
                 let st = Box::from_raw(st_ptr);
+                st.cancel.store(true, Ordering::Relaxed);
                 DeleteObject(st.font_ui);
                 DeleteObject(st.font_bold);
                 DeleteObject(st.br_bg);
@@ -849,7 +862,8 @@ pub fn run(initial: Option<PathBuf>) {
         let (tx, rx) = mpsc::channel();
         let state = Box::new(AppState {
             lv, status, prog, combo, font_ui, font_bold, br_bg, br_header,
-            marquee: false, current_archive: None, tx, rx,
+            marquee: false, cancel: Arc::new(AtomicBool::new(false)),
+            current_archive: None, tx, rx,
         });
         let st_ptr = Box::into_raw(state);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, st_ptr as isize);

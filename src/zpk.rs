@@ -211,7 +211,7 @@ fn pack_one<W: Write>(
     bufs: &mut WorkBufs,
     done: &mut u64,
     total: u64,
-    cb: &mut dyn FnMut(u64, u64, &str),
+    cb: &mut dyn FnMut(u64, u64, &str) -> bool,
 ) -> io::Result<(u64, u64)> {
     let nb = arch_name.as_bytes();
     if nb.is_empty() || nb.len() > u16::MAX as usize {
@@ -241,7 +241,9 @@ fn pack_one<W: Write>(
                 w.write_all(&(clen as u32).to_le_bytes())?;
                 w.write_all(&bufs.comp[..clen])?;
                 packed += clen as u64;
-                cb(*done, total, arch_name);
+                if !cb(*done, total, arch_name) {
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+                }
                 continue;
             }
         }
@@ -249,7 +251,9 @@ fn pack_one<W: Write>(
         w.write_all(&(n as u32).to_le_bytes())?;
         w.write_all(&bufs.raw[..n])?;
         packed += n as u64;
-        cb(*done, total, arch_name);
+        if !cb(*done, total, arch_name) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+        }
     }
     w.write_all(&0u32.to_le_bytes())?;
     w.write_all(&crc.to_le_bytes())?;
@@ -277,7 +281,7 @@ fn walk_pack<W: Write>(
     st: &mut Stats,
     done: &mut u64,
     total: u64,
-    cb: &mut dyn FnMut(u64, u64, &str),
+    cb: &mut dyn FnMut(u64, u64, &str) -> bool,
 ) -> io::Result<()> {
     let meta = fs::symlink_metadata(root)?;
     if meta.is_file() {
@@ -299,22 +303,28 @@ pub fn compress_with_progress(
     archive: &Path,
     inputs: &[PathBuf],
     compress_flag: bool,
-    cb: &mut dyn FnMut(u64, u64, &str),
+    cb: &mut dyn FnMut(u64, u64, &str) -> bool,
 ) -> io::Result<Stats> {
     let mut total = 0u64;
     for inp in inputs { let _ = calc_total(inp, &mut total); }
-    let mut w = BufWriter::with_capacity(CHUNK_SIZE, File::create(archive)?);
-    w.write_all(MAGIC)?;
-    let mut bufs = WorkBufs::new();
-    let mut st = Stats::default();
-    let mut done = 0u64;
-    for inp in inputs {
-        let base = inp.parent().unwrap_or_else(|| Path::new(""));
-        walk_pack(&mut w, inp, base, compress_flag, &mut bufs, &mut st, &mut done, total, cb)?;
+    let res = (|| -> io::Result<Stats> {
+        let mut w = BufWriter::with_capacity(CHUNK_SIZE, File::create(archive)?);
+        w.write_all(MAGIC)?;
+        let mut bufs = WorkBufs::new();
+        let mut st = Stats::default();
+        let mut done = 0u64;
+        for inp in inputs {
+            let base = inp.parent().unwrap_or_else(|| Path::new(""));
+            walk_pack(&mut w, inp, base, compress_flag, &mut bufs, &mut st, &mut done, total, cb)?;
+        }
+        w.write_all(&[0u8])?;
+        w.flush()?;
+        Ok(st)
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(archive);
     }
-    w.write_all(&[0u8])?;
-    w.flush()?;
-    Ok(st)
+    res
 }
 
 pub fn list(archive: &Path) -> io::Result<Vec<EntryInfo>> {
@@ -353,7 +363,7 @@ pub fn extract_with_progress(
     dest: Option<&Path>,
     flat: bool,
     test_only: bool,
-    cb: &mut dyn FnMut(u64, u64, &str),
+    cb: &mut dyn FnMut(u64, u64, &str) -> bool,
 ) -> io::Result<Stats> {
     let f = File::open(archive)?;
     let total = f.metadata().map(|m| m.len()).unwrap_or(0);
@@ -373,28 +383,37 @@ pub fn extract_with_progress(
         r.read_exact(&mut name_buf)?;
         let safe_rel = sanitize_rel_path(Path::new(String::from_utf8_lossy(&name_buf).as_ref()));
 
-        let mut out_file = if test_only {
+        let out_path = if test_only {
             None
         } else {
-            let out_path = if flat {
+            let p = if flat {
                 base_dir.join(Path::new(&safe_rel).file_name().unwrap_or_else(|| "file".as_ref()))
             } else {
                 base_dir.join(&safe_rel)
             };
-            if let Some(p) = out_path.parent() { fs::create_dir_all(p)?; }
-            Some(BufWriter::with_capacity(CHUNK_SIZE, File::create(out_path)?))
+            if let Some(parent) = p.parent() { fs::create_dir_all(parent)?; }
+            Some(p)
+        };
+        let mut out_file = match &out_path {
+            Some(p) => Some(BufWriter::with_capacity(CHUNK_SIZE, File::create(p)?)),
+            None => None,
         };
 
         let mut crc = 0u32;
+        let mut cancelled = false;
         loop {
             let raw_len = read_u32(&mut r)? as usize;
             if raw_len == 0 { break; }
             if raw_len > CHUNK_SIZE {
+                drop(out_file);
+                if let Some(p) = &out_path { let _ = fs::remove_file(p); }
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "chunk too large"));
             }
             let flag = read_u8(&mut r)?;
             let comp_len = read_u32(&mut r)? as usize;
             if comp_len > CHUNK_SIZE {
+                drop(out_file);
+                if let Some(p) = &out_path { let _ = fs::remove_file(p); }
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "comp chunk too large"));
             }
             let data = if flag == 0 {
@@ -409,10 +428,20 @@ pub fn extract_with_progress(
             st.orig_bytes += raw_len as u64;
             st.packed_bytes += comp_len as u64;
             if let Some(ref mut w) = out_file { w.write_all(data)?; }
-            cb(st.packed_bytes.min(total), total, &safe_rel);
+            if !cb(st.packed_bytes.min(total), total, &safe_rel) {
+                cancelled = true;
+                break;
+            }
+        }
+        if cancelled {
+            drop(out_file);
+            if let Some(p) = &out_path { let _ = fs::remove_file(p); }
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
         }
         let expected = read_u32(&mut r)?;
         if crc != expected {
+            drop(out_file);
+            if let Some(p) = &out_path { let _ = fs::remove_file(p); }
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("CRC mismatch: {safe_rel}"),

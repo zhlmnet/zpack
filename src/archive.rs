@@ -77,7 +77,7 @@ fn copy_stream<R: Read + ?Sized, W: Write>(
     done: &mut u64,
     total: u64,
     name: &str,
-    cb: &mut dyn FnMut(u64, u64, &str),
+    cb: &mut dyn FnMut(u64, u64, &str) -> bool,
 ) -> io::Result<u64> {
     let mut copied = 0u64;
     loop {
@@ -86,9 +86,33 @@ fn copy_stream<R: Read + ?Sized, W: Write>(
         w.write_all(&buf[..n])?;
         copied += n as u64;
         *done += n as u64;
-        cb(*done, total, name);
+        if !cb(*done, total, name) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+        }
     }
     Ok(copied)
+}
+
+fn write_extracted_file<R: Read + ?Sized>(
+    r: &mut R,
+    out_p: &Path,
+    buf: &mut [u8],
+    done: &mut u64,
+    total: u64,
+    name: &str,
+    cb: &mut dyn FnMut(u64, u64, &str) -> bool,
+) -> io::Result<u64> {
+    if let Some(p) = out_p.parent() { fs::create_dir_all(p)?; }
+    let res = (|| -> io::Result<u64> {
+        let mut w = BufWriter::with_capacity(IO_BUF, File::create(out_p)?);
+        let copied = copy_stream(r, &mut w, buf, done, total, name, cb)?;
+        w.flush()?;
+        Ok(copied)
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(out_p);
+    }
+    res
 }
 
 fn drain_stream<R: Read + ?Sized>(
@@ -97,7 +121,7 @@ fn drain_stream<R: Read + ?Sized>(
     done: &mut u64,
     total: u64,
     name: &str,
-    cb: &mut dyn FnMut(u64, u64, &str),
+    cb: &mut dyn FnMut(u64, u64, &str) -> bool,
 ) -> io::Result<u64> {
     let mut read_total = 0u64;
     loop {
@@ -105,7 +129,9 @@ fn drain_stream<R: Read + ?Sized>(
         if n == 0 { break; }
         read_total += n as u64;
         *done += n as u64;
-        cb(*done, total, name);
+        if !cb(*done, total, name) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+        }
     }
     Ok(read_total)
 }
@@ -229,7 +255,7 @@ pub fn smart_extract_dir(archive: &Path, base_dir: &Path) -> PathBuf {
 }
 
 pub fn extract(archive: &Path, dest: &Path, flat: bool, test_only: bool) -> io::Result<Stats> {
-    extract_with_progress(archive, dest, flat, test_only, &mut |_, _, _| {})
+    extract_with_progress(archive, dest, flat, test_only, &mut |_, _, _| true)
 }
 
 pub fn extract_with_progress(
@@ -237,7 +263,7 @@ pub fn extract_with_progress(
     dest: &Path,
     flat: bool,
     test_only: bool,
-    cb: &mut dyn FnMut(u64, u64, &str),
+    cb: &mut dyn FnMut(u64, u64, &str) -> bool,
 ) -> io::Result<Stats> {
     match Format::detect(archive)? {
         Format::Zpk => zpk::extract_with_progress(archive, Some(dest), flat, test_only, cb),
@@ -264,7 +290,7 @@ fn extract_zip(
     dest: &Path,
     flat: bool,
     test_only: bool,
-    cb: &mut dyn FnMut(u64, u64, &str),
+    cb: &mut dyn FnMut(u64, u64, &str) -> bool,
 ) -> io::Result<Stats> {
     let mut z = ZipArchive::new(BufReader::with_capacity(IO_BUF, File::open(archive)?))
         .map_err(io::Error::other)?;
@@ -287,10 +313,7 @@ fn extract_zip(
             st.orig_bytes += drain_stream(&mut f, &mut buf, &mut done, total, &safe_rel, cb)?;
         } else {
             let out_p = target_path(dest, &safe_rel, flat);
-            if let Some(p) = out_p.parent() { fs::create_dir_all(p)?; }
-            let mut w = BufWriter::with_capacity(IO_BUF, File::create(out_p)?);
-            st.orig_bytes += copy_stream(&mut f, &mut w, &mut buf, &mut done, total, &safe_rel, cb)?;
-            w.flush()?;
+            st.orig_bytes += write_extracted_file(&mut f, &out_p, &mut buf, &mut done, total, &safe_rel, cb)?;
         }
         st.files += 1;
     }
@@ -303,7 +326,7 @@ fn extract_tar<R: Read>(
     flat: bool,
     test_only: bool,
     total: u64,
-    cb: &mut dyn FnMut(u64, u64, &str),
+    cb: &mut dyn FnMut(u64, u64, &str) -> bool,
 ) -> io::Result<Stats> {
     let mut ar = tar::Archive::new(r);
     let mut buf = vec![0u8; IO_BUF];
@@ -318,10 +341,7 @@ fn extract_tar<R: Read>(
             st.orig_bytes += drain_stream(&mut e, &mut buf, &mut done, total, &safe_rel, cb)?;
         } else {
             let out_p = target_path(dest, &safe_rel, flat);
-            if let Some(p) = out_p.parent() { fs::create_dir_all(p)?; }
-            let mut w = BufWriter::with_capacity(IO_BUF, File::create(out_p)?);
-            st.orig_bytes += copy_stream(&mut e, &mut w, &mut buf, &mut done, total, &safe_rel, cb)?;
-            w.flush()?;
+            st.orig_bytes += write_extracted_file(&mut e, &out_p, &mut buf, &mut done, total, &safe_rel, cb)?;
         }
         st.files += 1;
     }
@@ -333,7 +353,7 @@ fn extract_7z(
     dest: &Path,
     flat: bool,
     test_only: bool,
-    cb: &mut dyn FnMut(u64, u64, &str),
+    cb: &mut dyn FnMut(u64, u64, &str) -> bool,
 ) -> io::Result<Stats> {
     let f = File::open(archive)?;
     let len = f.metadata()?.len();
@@ -351,11 +371,7 @@ fn extract_7z(
             drain_stream(reader, &mut buf, &mut done, total, &safe_rel, cb)
         } else {
             let out_p = target_path(dest, &safe_rel, flat);
-            if let Some(p) = out_p.parent() { fs::create_dir_all(p)?; }
-            let mut w = BufWriter::with_capacity(IO_BUF, File::create(out_p)?);
-            let copied = copy_stream(reader, &mut w, &mut buf, &mut done, total, &safe_rel, cb)?;
-            w.flush()?;
-            Ok(copied)
+            write_extracted_file(reader, &out_p, &mut buf, &mut done, total, &safe_rel, cb)
         }
         .map_err(|e| sevenz_rust::Error::Io(e, entry.name.clone().into()))?;
         st.orig_bytes += n;
@@ -367,17 +383,17 @@ fn extract_7z(
 }
 
 pub fn compress(archive: &Path, inputs: &[PathBuf], store_only: bool) -> io::Result<Stats> {
-    compress_with_progress(archive, inputs, store_only, &mut |_, _, _| {})
+    compress_with_progress(archive, inputs, store_only, &mut |_, _, _| true)
 }
 
 pub fn compress_with_progress(
     archive: &Path,
     inputs: &[PathBuf],
     store_only: bool,
-    cb: &mut dyn FnMut(u64, u64, &str),
+    cb: &mut dyn FnMut(u64, u64, &str) -> bool,
 ) -> io::Result<Stats> {
     let fmt = Format::from_path(archive).unwrap_or(Format::Zip);
-    match fmt {
+    let res = match fmt {
         Format::Zpk => zpk::compress_with_progress(archive, inputs, !store_only, cb),
         Format::Zip => compress_zip(archive, inputs, store_only, cb),
         Format::Tar => compress_tar(BufWriter::with_capacity(IO_BUF, File::create(archive)?), inputs, archive, cb),
@@ -387,14 +403,18 @@ pub fn compress_with_progress(
             compress_tar(enc, inputs, archive, cb)
         }
         Format::SevenZ => compress_7z(archive, inputs, cb),
+    };
+    if res.is_err() {
+        let _ = fs::remove_file(archive);
     }
+    res
 }
 
 fn compress_zip(
     archive: &Path,
     inputs: &[PathBuf],
     store_only: bool,
-    cb: &mut dyn FnMut(u64, u64, &str),
+    cb: &mut dyn FnMut(u64, u64, &str) -> bool,
 ) -> io::Result<Stats> {
     let mut files = Vec::new();
     for inp in inputs {
@@ -426,7 +446,7 @@ fn compress_tar<W: Write>(
     w: W,
     inputs: &[PathBuf],
     archive: &Path,
-    cb: &mut dyn FnMut(u64, u64, &str),
+    cb: &mut dyn FnMut(u64, u64, &str) -> bool,
 ) -> io::Result<Stats> {
     let mut files = Vec::new();
     for inp in inputs {
@@ -443,7 +463,9 @@ fn compress_tar<W: Write>(
         st.orig_bytes += len;
         done += len;
         st.files += 1;
-        cb(done, total, &name);
+        if !cb(done, total, &name) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+        }
     }
     tb.finish()?;
     drop(tb);
@@ -454,7 +476,7 @@ fn compress_tar<W: Write>(
 fn compress_7z(
     archive: &Path,
     inputs: &[PathBuf],
-    cb: &mut dyn FnMut(u64, u64, &str),
+    cb: &mut dyn FnMut(u64, u64, &str) -> bool,
 ) -> io::Result<Stats> {
     let mut files = Vec::new();
     for inp in inputs {
@@ -466,14 +488,18 @@ fn compress_7z(
     let mut st = Stats::default();
     let mut done = 0u64;
     for (disk, name, len) in files {
-        cb(done, total, &name);
+        if !cb(done, total, &name) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+        }
         let f = File::open(&disk)?;
         let entry = sevenz_rust::SevenZArchiveEntry::from_path(&disk, name.clone());
         sz.push_archive_entry(entry, Some(f)).map_err(io::Error::other)?;
         st.orig_bytes += len;
         done += len;
         st.files += 1;
-        cb(done, total, &name);
+        if !cb(done, total, &name) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+        }
     }
     sz.finish().map_err(io::Error::other)?;
     st.packed_bytes = fs::metadata(archive).map(|m| m.len()).unwrap_or(0);
