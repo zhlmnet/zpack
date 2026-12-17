@@ -7,19 +7,26 @@ use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
+use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, MAX_PATH, POINT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, MAX_PATH, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateFontW, COLOR_BTNFACE, DEFAULT_CHARSET, DEFAULT_PITCH, FF_DONTCARE, FW_NORMAL, HFONT,
+    CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, FillRect, RoundRect,
+    SelectObject, SetBkColor, SetBkMode, SetTextColor, DEFAULT_CHARSET, DEFAULT_PITCH,
+    DT_CENTER, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, HBRUSH, HDC,
+    HFONT, PS_SOLID, TRANSPARENT,
 };
 use windows_sys::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{
-    InitCommonControlsEx, INITCOMMONCONTROLSEX, ICC_BAR_CLASSES, ICC_LISTVIEW_CLASSES,
-    LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVCFMT_RIGHT, LVCOLUMNW, LVIF_TEXT,
-    LVITEMW, LVM_DELETEALLITEMS, LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETITEMTEXTW,
-    LVM_SETEXTENDEDLISTVIEWSTYLE, LVS_EX_FULLROWSELECT, LVS_EX_GRIDLINES, LVS_REPORT,
-    LVS_SHOWSELALWAYS, SBARS_SIZEGRIP, SB_SETTEXTW, STATUSCLASSNAMEW, WC_LISTVIEWW,
+    InitCommonControlsEx, SetWindowTheme, DRAWITEMSTRUCT, ICC_LISTVIEW_CLASSES,
+    ICC_PROGRESS_CLASS, INITCOMMONCONTROLSEX, LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT,
+    LVCFMT_RIGHT, LVCOLUMNW, LVIF_TEXT, LVITEMW, LVM_DELETEALLITEMS, LVM_INSERTCOLUMNW,
+    LVM_INSERTITEMW, LVM_SETBKCOLOR, LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE,
+    LVM_SETITEMTEXTW, LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR, LVS_EX_DOUBLEBUFFER,
+    LVS_EX_FULLROWSELECT, LVS_REPORT, LVS_SHOWSELALWAYS, ODS_SELECTED, PBM_SETMARQUEE,
+    PBM_SETPOS, PBM_SETRANGE32, PBS_MARQUEE, PBS_SMOOTH, PROGRESS_CLASSW, WC_LISTVIEWW,
 };
 use windows_sys::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, GetSaveFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST,
@@ -35,6 +42,23 @@ use crate::archive::{self, EntryInfo};
 use crate::i18n::tr;
 use crate::win_menu;
 
+const fn rgb(r: u8, g: u8, b: u8) -> u32 {
+    (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
+}
+
+// Rust-inspired Carbon Dark palette
+pub(crate) const COL_BG: u32 = rgb(22, 25, 32);        // #161920
+pub(crate) const COL_HEADER: u32 = rgb(29, 33, 43);    // #1D212B
+pub(crate) const COL_LIST: u32 = rgb(17, 20, 26);      // #11141A
+const COL_BTN: u32 = rgb(39, 45, 58);                  // #272D3A
+const COL_BTN_PRESS: u32 = rgb(31, 36, 47);            // #1F242F
+const COL_BTN_BORDER: u32 = rgb(58, 67, 86);           // #3A4356
+const COL_ACCENT: u32 = rgb(222, 91, 51);              // #DE5B33 Rust Orange
+const COL_ACCENT_PRESS: u32 = rgb(184, 69, 34);        // #B84522
+pub(crate) const COL_TEXT: u32 = rgb(237, 241, 247);   // #EDF1F7
+pub(crate) const COL_MUTED: u32 = rgb(140, 151, 171);  // #8C97AB
+const COL_DIVIDER: u32 = rgb(42, 49, 64);              // #2A3140
+
 const ID_BTN_OPEN: usize = 101;
 const ID_BTN_ADD: usize = 102;
 const ID_BTN_ADD_DIR: usize = 103;
@@ -44,11 +68,13 @@ const ID_COMBO_FMT: usize = 106;
 const ID_BTN_MENU: usize = 107;
 const ID_LISTVIEW: usize = 108;
 const ID_STATUS: usize = 109;
+const ID_PROG: usize = 110;
 const ID_CTX_EXTRACT_HERE: usize = 201;
 const ID_CTX_UNINSTALL_MENU: usize = 202;
 const WM_WORKER_DONE: u32 = WM_APP + 1;
 
 enum WorkerMsg {
+    Progress(u64, u64, String),
     Listed(PathBuf, Result<Vec<EntryInfo>, String>),
     ActionDone(String, Option<PathBuf>),
 }
@@ -56,7 +82,13 @@ enum WorkerMsg {
 struct AppState {
     lv: HWND,
     status: HWND,
+    prog: HWND,
     combo: HWND,
+    font_ui: HFONT,
+    font_bold: HFONT,
+    br_bg: HBRUSH,
+    br_header: HBRUSH,
+    marquee: bool,
     current_archive: Option<PathBuf>,
     tx: Sender<WorkerMsg>,
     rx: Receiver<WorkerMsg>,
@@ -64,6 +96,16 @@ struct AppState {
 
 pub(crate) fn to_wide(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(Some(0)).collect()
+}
+
+pub(crate) unsafe fn enable_dark_titlebar(hwnd: HWND) {
+    let dark: i32 = 1;
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+        &dark as *const i32 as *const _,
+        std::mem::size_of::<i32>() as u32,
+    );
 }
 
 pub(crate) unsafe fn msg_box(owner: HWND, title: &str, text: &str, is_err: bool) {
@@ -80,8 +122,59 @@ fn fmt_size(b: u64) -> String {
 }
 
 unsafe fn set_status(hwnd_status: HWND, text: &str) {
-    let w = to_wide(text);
-    SendMessageW(hwnd_status, SB_SETTEXTW, 0, w.as_ptr() as LPARAM);
+    let w = to_wide(&format!("  {text}"));
+    SetWindowTextW(hwnd_status, w.as_ptr());
+}
+
+unsafe fn show_prog(st: &mut AppState, visible: bool) {
+    if visible {
+        SendMessageW(st.prog, PBM_SETPOS, 0, 0);
+        ShowWindow(st.prog, SW_SHOW);
+    } else {
+        if st.marquee {
+            st.marquee = false;
+            SendMessageW(st.prog, PBM_SETMARQUEE, 0, 0);
+        }
+        ShowWindow(st.prog, SW_HIDE);
+    }
+}
+
+unsafe fn draw_modern_button(dis: &DRAWITEMSTRUCT, font: HFONT, font_bold: HFONT) {
+    let hdc = dis.hDC;
+    let rc = dis.rcItem;
+    let is_primary = dis.CtlID as usize == ID_BTN_EXTRACT;
+    let pressed = (dis.itemState & ODS_SELECTED) != 0;
+
+    let br_hdr = CreateSolidBrush(COL_HEADER);
+    FillRect(hdc, &rc, br_hdr);
+    DeleteObject(br_hdr);
+
+    let (fill_col, border_col) = if is_primary {
+        (if pressed { COL_ACCENT_PRESS } else { COL_ACCENT }, COL_ACCENT)
+    } else {
+        (if pressed { COL_BTN_PRESS } else { COL_BTN }, COL_BTN_BORDER)
+    };
+
+    let br = CreateSolidBrush(fill_col);
+    let pen = CreatePen(PS_SOLID, 1, border_col);
+    let old_br = SelectObject(hdc, br);
+    let old_pen = SelectObject(hdc, pen);
+    RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, 10, 10);
+    SelectObject(hdc, old_br);
+    SelectObject(hdc, old_pen);
+    DeleteObject(br);
+    DeleteObject(pen);
+
+    let mut text = [0u16; 64];
+    let len = GetWindowTextW(dis.hwndItem, text.as_mut_ptr(), text.len() as i32);
+    if len > 0 {
+        let old_f = SelectObject(hdc, if is_primary { font_bold } else { font });
+        SetBkMode(hdc, TRANSPARENT as i32);
+        SetTextColor(hdc, COL_TEXT);
+        let mut trc = rc;
+        DrawTextW(hdc, text.as_ptr(), len, &mut trc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        SelectObject(hdc, old_f);
+    }
 }
 
 unsafe fn populate_list(lv: HWND, entries: &[EntryInfo]) {
@@ -212,7 +305,18 @@ unsafe fn selected_ext(combo: HWND) -> &'static str {
     }
 }
 
-unsafe fn spawn_open(hwnd: HWND, st: &AppState, path: PathBuf) {
+fn make_progress_cb(tx: Sender<WorkerMsg>, hwnd_val: isize) -> impl FnMut(u64, u64, &str) {
+    let mut last = Instant::now() - Duration::from_millis(100);
+    move |done: u64, total: u64, name: &str| {
+        if last.elapsed() >= Duration::from_millis(30) || (total > 0 && done >= total) {
+            last = Instant::now();
+            let _ = tx.send(WorkerMsg::Progress(done, total, name.to_string()));
+            unsafe { PostMessageW(hwnd_val as HWND, WM_WORKER_DONE, 0, 0); }
+        }
+    }
+}
+
+unsafe fn spawn_open(hwnd: HWND, st: &mut AppState, path: PathBuf) {
     let s = tr();
     set_status(st.status, &format!("{} {} ...", s.status_loading, path.display()));
     let tx = st.tx.clone();
@@ -224,17 +328,19 @@ unsafe fn spawn_open(hwnd: HWND, st: &AppState, path: PathBuf) {
     });
 }
 
-unsafe fn spawn_pack(hwnd: HWND, st: &AppState, inputs: Vec<PathBuf>) {
+unsafe fn spawn_pack(hwnd: HWND, st: &mut AppState, inputs: Vec<PathBuf>) {
     let s = tr();
     let ext = selected_ext(st.combo);
     let Some(out_arch) = pick_save_archive(hwnd, ext) else { return; };
     set_status(st.status, &format!("{} {} ...", s.status_packing, out_arch.display()));
+    show_prog(st, true);
     let tx = st.tx.clone();
     let hwnd_val = hwnd as isize;
     thread::spawn(move || {
-        let msg = match archive::compress(&out_arch, &inputs, false) {
-            Ok(st) => (
-                format!("{}: {} {} ({} -> {})", s.msg_pack_ok, st.files, s.files_unit, fmt_size(st.orig_bytes), fmt_size(st.packed_bytes)),
+        let mut cb = make_progress_cb(tx.clone(), hwnd_val);
+        let msg = match archive::compress_with_progress(&out_arch, &inputs, false, &mut cb) {
+            Ok(res) => (
+                format!("{}: {} {} ({} -> {})", s.msg_pack_ok, res.files, s.files_unit, fmt_size(res.orig_bytes), fmt_size(res.packed_bytes)),
                 Some(out_arch),
             ),
             Err(e) => (format!("{}: {e}", s.msg_pack_err), None),
@@ -244,14 +350,16 @@ unsafe fn spawn_pack(hwnd: HWND, st: &AppState, inputs: Vec<PathBuf>) {
     });
 }
 
-unsafe fn spawn_extract(hwnd: HWND, st: &AppState, arch: PathBuf, dest: PathBuf) {
+unsafe fn spawn_extract(hwnd: HWND, st: &mut AppState, arch: PathBuf, dest: PathBuf) {
     let s = tr();
     set_status(st.status, &format!("{} {} ...", s.status_extracting, dest.display()));
+    show_prog(st, true);
     let tx = st.tx.clone();
     let hwnd_val = hwnd as isize;
     thread::spawn(move || {
-        let res = match archive::extract(&arch, &dest, false, false) {
-            Ok(st) => format!("{}: {} {} ({})", s.msg_extract_ok, st.files, s.files_unit, fmt_size(st.orig_bytes)),
+        let mut cb = make_progress_cb(tx.clone(), hwnd_val);
+        let res = match archive::extract_with_progress(&arch, &dest, false, false, &mut cb) {
+            Ok(res) => format!("{}: {} {} ({})", s.msg_extract_ok, res.files, s.files_unit, fmt_size(res.orig_bytes)),
             Err(e) => format!("{}: {e}", s.msg_extract_err),
         };
         let _ = tx.send(WorkerMsg::ActionDone(res, None));
@@ -289,12 +397,51 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
     let s = tr();
 
     match msg {
+        WM_ERASEBKGND if !st_ptr.is_null() => {
+            let st = &*st_ptr;
+            let hdc = wp as HDC;
+            let mut rc: RECT = std::mem::zeroed();
+            GetClientRect(hwnd, &mut rc);
+            FillRect(hdc, &rc, st.br_bg);
+            let hdr_rc = RECT { left: 0, top: 0, right: rc.right, bottom: 56 };
+            FillRect(hdc, &hdr_rc, st.br_header);
+            let foot_rc = RECT { left: 0, top: (rc.bottom - 32).max(60), right: rc.right, bottom: rc.bottom };
+            FillRect(hdc, &foot_rc, st.br_header);
+            let br_div = CreateSolidBrush(COL_DIVIDER);
+            let div_rc = RECT { left: 0, top: 56, right: rc.right, bottom: 57 };
+            FillRect(hdc, &div_rc, br_div);
+            let bdiv_rc = RECT { left: 0, top: (rc.bottom - 33).max(60), right: rc.right, bottom: (rc.bottom - 32).max(61) };
+            FillRect(hdc, &bdiv_rc, br_div);
+            DeleteObject(br_div);
+            1
+        }
+        WM_DRAWITEM if !st_ptr.is_null() => {
+            let st = &*st_ptr;
+            let dis = &*(lp as *const DRAWITEMSTRUCT);
+            draw_modern_button(dis, st.font_ui, st.font_bold);
+            1
+        }
+        WM_CTLCOLORSTATIC if !st_ptr.is_null() => {
+            let st = &*st_ptr;
+            let hdc = wp as HDC;
+            SetTextColor(hdc, COL_MUTED);
+            SetBkColor(hdc, COL_HEADER);
+            st.br_header as LRESULT
+        }
         WM_SIZE if !st_ptr.is_null() => {
             let st = &*st_ptr;
             let w = (lp & 0xFFFF) as i32;
             let h = ((lp >> 16) & 0xFFFF) as i32;
-            MoveWindow(st.lv, 8, 44, (w - 16).max(100), (h - 74).max(100), 1);
-            SendMessageW(st.status, WM_SIZE, 0, 0);
+            let lv_w = (w - 24).max(120);
+            let lv_h = (h - 104).max(100);
+            MoveWindow(st.lv, 12, 66, lv_w, lv_h, 1);
+            let prog_w = 180;
+            let foot_y = (h - 32).max(60);
+            MoveWindow(st.status, 0, foot_y, (w - prog_w - 16).max(120), 32, 1);
+            MoveWindow(st.prog, (w - prog_w - 10).max(130), foot_y + 7, prog_w, 18, 1);
+            let name_w = (lv_w - 390).max(200);
+            SendMessageW(st.lv, LVM_SETCOLUMNWIDTH, 0, name_w as LPARAM);
+            InvalidateRect(hwnd, null(), 1);
             0
         }
         WM_CONTEXTMENU if !st_ptr.is_null() => {
@@ -341,11 +488,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                         return 0;
                     };
                     set_status(st.status, s.status_testing);
+                    show_prog(st, true);
                     let tx = st.tx.clone();
                     let hwnd_val = hwnd as isize;
                     thread::spawn(move || {
-                        let res = match archive::extract(&arch, Path::new("."), false, true) {
-                            Ok(st) => format!("{} ({} {}, {})", s.msg_test_ok, st.files, s.files_unit, fmt_size(st.orig_bytes)),
+                        let mut cb = make_progress_cb(tx.clone(), hwnd_val);
+                        let res = match archive::extract_with_progress(&arch, Path::new("."), false, true, &mut cb) {
+                            Ok(res) => format!("{} ({} {}, {})", s.msg_test_ok, res.files, s.files_unit, fmt_size(res.orig_bytes)),
                             Err(e) => format!("{}: {e}", s.msg_test_err),
                         };
                         let _ = tx.send(WorkerMsg::ActionDone(res, None));
@@ -371,7 +520,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             0
         }
         WM_DROPFILES if !st_ptr.is_null() => {
-            let st = &*st_ptr;
+            let st = &mut *st_ptr;
             let hdrop = wp as HDROP;
             let count = DragQueryFileW(hdrop, u32::MAX, null_mut(), 0);
             let mut paths = Vec::with_capacity(count as usize);
@@ -394,20 +543,44 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             let st = &mut *st_ptr;
             while let Ok(m) = st.rx.try_recv() {
                 match m {
+                    WorkerMsg::Progress(done, total, name) => {
+                        if total > 0 {
+                            if st.marquee {
+                                st.marquee = false;
+                                SendMessageW(st.prog, PBM_SETMARQUEE, 0, 0);
+                            }
+                            let pos = ((done.min(total) as u128 * 1000) / total as u128) as WPARAM;
+                            SendMessageW(st.prog, PBM_SETPOS, pos, 0);
+                            set_status(st.status, &format!("{}%  ({} / {})  {}", pos / 10, fmt_size(done), fmt_size(total), name));
+                        } else {
+                            if !st.marquee {
+                                st.marquee = true;
+                                let style = GetWindowLongPtrW(st.prog, GWL_STYLE) as u32;
+                                SetWindowLongPtrW(st.prog, GWL_STYLE, (style | PBS_MARQUEE) as isize);
+                                SendMessageW(st.prog, PBM_SETMARQUEE, 1, 30);
+                            }
+                            set_status(st.status, &format!("{} {}  {}", s.prog_processed, fmt_size(done), name));
+                        }
+                    }
                     WorkerMsg::Listed(path, Ok(entries)) => {
+                        show_prog(st, false);
                         let tot_o: u64 = entries.iter().map(|e| e.orig_size).sum();
                         let tot_p: u64 = entries.iter().map(|e| e.packed_size).sum();
                         populate_list(st.lv, &entries);
-                        let title = to_wide(&format!("ZPack - {}", path.display()));
+                        let title = to_wide(&format!("ZPack — {}", path.display()));
                         SetWindowTextW(hwnd, title.as_ptr());
                         set_status(
                             st.status,
-                            &format!("{} {} | {} {} | {} {}", entries.len(), s.files_unit, s.orig_label, fmt_size(tot_o), s.packed_label, fmt_size(tot_p)),
+                            &format!("{} {}   •   {} {}   •   {} {}", entries.len(), s.files_unit, s.orig_label, fmt_size(tot_o), s.packed_label, fmt_size(tot_p)),
                         );
                         st.current_archive = Some(path);
                     }
-                    WorkerMsg::Listed(_, Err(e)) => set_status(st.status, &format!("{}: {e}", s.msg_open_err)),
+                    WorkerMsg::Listed(_, Err(e)) => {
+                        show_prog(st, false);
+                        set_status(st.status, &format!("{}: {e}", s.msg_open_err));
+                    }
                     WorkerMsg::ActionDone(msg, reopen) => {
+                        show_prog(st, false);
                         set_status(st.status, &msg);
                         if let Some(p) = reopen { spawn_open(hwnd, st, p); }
                     }
@@ -417,7 +590,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         WM_DESTROY => {
             if !st_ptr.is_null() {
-                drop(Box::from_raw(st_ptr));
+                let st = Box::from_raw(st_ptr);
+                DeleteObject(st.font_ui);
+                DeleteObject(st.font_bold);
+                DeleteObject(st.br_bg);
+                DeleteObject(st.br_header);
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             }
             PostQuitMessage(0);
@@ -433,12 +610,14 @@ pub fn run(initial: Option<PathBuf>) {
         CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
         let icc = INITCOMMONCONTROLSEX {
             dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
-            dwICC: ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES,
+            dwICC: ICC_LISTVIEW_CLASSES | ICC_PROGRESS_CLASS,
         };
         InitCommonControlsEx(&icc);
 
         let hinst = GetModuleHandleW(null());
         let cls_name = to_wide("ZPackMainWnd");
+        let br_bg = CreateSolidBrush(COL_BG);
+        let br_header = CreateSolidBrush(COL_HEADER);
         let wc = WNDCLASSW {
             style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(wnd_proc),
@@ -450,7 +629,7 @@ pub fn run(initial: Option<PathBuf>) {
                 if ic.is_null() { LoadIconW(null_mut(), IDI_APPLICATION) } else { ic }
             },
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
-            hbrBackground: (COLOR_BTNFACE + 1) as _,
+            hbrBackground: br_bg,
             lpszMenuName: null(),
             lpszClassName: cls_name.as_ptr(),
         };
@@ -464,46 +643,53 @@ pub fn run(initial: Option<PathBuf>) {
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            840,
-            540,
+            920,
+            580,
             null_mut(),
             null_mut(),
             hinst,
             null(),
         );
+        enable_dark_titlebar(hwnd);
         DragAcceptFiles(hwnd, 1);
 
         let font_name = to_wide("Segoe UI");
-        let font: HFONT = CreateFontW(
-            -14, 0, 0, 0, FW_NORMAL as i32, 0, 0, 0, DEFAULT_CHARSET as u32,
+        let font_ui: HFONT = CreateFontW(
+            -15, 0, 0, 0, FW_NORMAL as i32, 0, 0, 0, DEFAULT_CHARSET as u32,
             0, 0, 0, (DEFAULT_PITCH | FF_DONTCARE) as u32, font_name.as_ptr(),
         );
+        let font_bold: HFONT = CreateFontW(
+            -15, 0, 0, 0, FW_SEMIBOLD as i32, 0, 0, 0, DEFAULT_CHARSET as u32,
+            0, 0, 0, (DEFAULT_PITCH | FF_DONTCARE) as u32, font_name.as_ptr(),
+        );
+
         let btn_cls = to_wide("BUTTON");
         let buttons = [
-            (ID_BTN_OPEN, s.btn_open, 8, 70),
-            (ID_BTN_ADD, s.btn_add_files, 84, 86),
-            (ID_BTN_ADD_DIR, s.btn_add_dir, 176, 86),
-            (ID_BTN_EXTRACT, s.btn_extract, 268, 86),
-            (ID_BTN_TEST, s.btn_test, 360, 64),
-            (ID_BTN_MENU, s.btn_reg_menu, 540, 114),
+            (ID_BTN_EXTRACT, s.btn_extract, 12, 102),
+            (ID_BTN_OPEN, s.btn_open, 124, 82),
+            (ID_BTN_ADD, s.btn_add_files, 214, 96),
+            (ID_BTN_ADD_DIR, s.btn_add_dir, 318, 96),
+            (ID_BTN_TEST, s.btn_test, 422, 74),
+            (ID_BTN_MENU, s.btn_reg_menu, 614, 124),
         ];
         for (id, label, x, w) in buttons {
             let lw = to_wide(label);
-            let b = CreateWindowExW(
+            CreateWindowExW(
                 0, btn_cls.as_ptr(), lw.as_ptr(),
-                WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32,
-                x, 8, w, 28, hwnd, id as _, hinst, null(),
+                WS_CHILD | WS_VISIBLE | BS_OWNERDRAW as u32,
+                x, 12, w, 32, hwnd, id as _, hinst, null(),
             );
-            SendMessageW(b, WM_SETFONT, font as WPARAM, 1);
         }
 
         let combo_cls = to_wide("COMBOBOX");
         let combo = CreateWindowExW(
             0, combo_cls.as_ptr(), null(),
             WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST as u32,
-            432, 9, 100, 140, hwnd, ID_COMBO_FMT as _, hinst, null(),
+            506, 15, 98, 160, hwnd, ID_COMBO_FMT as _, hinst, null(),
         );
-        SendMessageW(combo, WM_SETFONT, font as WPARAM, 1);
+        SendMessageW(combo, WM_SETFONT, font_ui as WPARAM, 1);
+        let dark_cfd = to_wide("DarkMode_CFD");
+        SetWindowTheme(combo, dark_cfd.as_ptr(), null());
         for fmt in ["ZIP", "7Z", "TAR.GZ", "TAR", "ZPK"] {
             let fw = to_wide(fmt);
             SendMessageW(combo, CB_ADDSTRING, 0, fw.as_ptr() as LPARAM);
@@ -511,25 +697,30 @@ pub fn run(initial: Option<PathBuf>) {
         SendMessageW(combo, CB_SETCURSEL, 0, 0);
 
         let lv = CreateWindowExW(
-            WS_EX_CLIENTEDGE,
+            0,
             WC_LISTVIEWW,
             null(),
             WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SHOWSELALWAYS,
-            8, 44, 808, 428, hwnd, ID_LISTVIEW as _, hinst, null(),
+            12, 66, 880, 444, hwnd, ID_LISTVIEW as _, hinst, null(),
         );
-        SendMessageW(lv, WM_SETFONT, font as WPARAM, 1);
+        SendMessageW(lv, WM_SETFONT, font_ui as WPARAM, 1);
+        let dark_exp = to_wide("DarkMode_Explorer");
+        SetWindowTheme(lv, dark_exp.as_ptr(), null());
+        SendMessageW(lv, LVM_SETBKCOLOR, 0, COL_LIST as LPARAM);
+        SendMessageW(lv, LVM_SETTEXTBKCOLOR, 0, COL_LIST as LPARAM);
+        SendMessageW(lv, LVM_SETTEXTCOLOR, 0, COL_TEXT as LPARAM);
         SendMessageW(
             lv,
             LVM_SETEXTENDEDLISTVIEWSTYLE,
             0,
-            (LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES) as LPARAM,
+            (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as LPARAM,
         );
         let cols = [
-            (s.col_name, 400, LVCFMT_LEFT),
+            (s.col_name, 480, LVCFMT_LEFT),
             (s.col_orig, 100, LVCFMT_RIGHT),
             (s.col_packed, 100, LVCFMT_RIGHT),
-            (s.col_ratio, 80, LVCFMT_RIGHT),
-            (s.col_crc, 95, LVCFMT_LEFT),
+            (s.col_ratio, 82, LVCFMT_RIGHT),
+            (s.col_crc, 96, LVCFMT_LEFT),
         ];
         for (i, (text, width, fmt)) in cols.iter().enumerate() {
             let mut tw = to_wide(text);
@@ -541,20 +732,36 @@ pub fn run(initial: Option<PathBuf>) {
             SendMessageW(lv, LVM_INSERTCOLUMNW, i, &col as *const _ as LPARAM);
         }
 
+        let st_cls = to_wide("STATIC");
         let status = CreateWindowExW(
-            0, STATUSCLASSNAMEW, null(),
-            WS_CHILD | WS_VISIBLE | SBARS_SIZEGRIP,
-            0, 0, 0, 0, hwnd, ID_STATUS as _, hinst, null(),
+            0,
+            st_cls.as_ptr(),
+            null(),
+            WS_CHILD | WS_VISIBLE | 0x0200 | 0x000C | 0x8000,
+            0, 514, 720, 32, hwnd, ID_STATUS as _, hinst, null(),
         );
+        SendMessageW(status, WM_SETFONT, font_ui as WPARAM, 1);
         set_status(status, s.status_ready);
 
+        let prog = CreateWindowExW(
+            0,
+            PROGRESS_CLASSW,
+            null(),
+            WS_CHILD | PBS_SMOOTH,
+            730, 521, 180, 18, hwnd, ID_PROG as _, hinst, null(),
+        );
+        SendMessageW(prog, PBM_SETRANGE32, 0, 1000);
+
         let (tx, rx) = mpsc::channel();
-        let state = Box::new(AppState { lv, status, combo, current_archive: None, tx, rx });
+        let state = Box::new(AppState {
+            lv, status, prog, combo, font_ui, font_bold, br_bg, br_header,
+            marquee: false, current_archive: None, tx, rx,
+        });
         let st_ptr = Box::into_raw(state);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, st_ptr as isize);
 
         if let Some(p) = initial {
-            spawn_open(hwnd, &*st_ptr, p);
+            spawn_open(hwnd, &mut *st_ptr, p);
         }
 
         let mut msg: MSG = std::mem::zeroed();

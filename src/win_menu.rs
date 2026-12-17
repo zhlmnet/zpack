@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateFontW, COLOR_BTNFACE, DEFAULT_CHARSET, DEFAULT_PITCH, FF_DONTCARE, FW_NORMAL, HFONT,
+    CreateFontW, CreateSolidBrush, DeleteObject, SetBkColor, SetTextColor, DEFAULT_CHARSET,
+    DEFAULT_PITCH, FF_DONTCARE, FW_NORMAL, HBRUSH, HDC, HFONT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::{
@@ -25,10 +26,13 @@ use windows_sys::Win32::UI::Controls::{
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::archive;
-use crate::gui_win32::{msg_box, pick_folder, pick_save_archive, to_wide};
+use crate::gui_win32::{
+    enable_dark_titlebar, msg_box, pick_folder, pick_save_archive, to_wide, COL_BG, COL_TEXT,
+};
 use crate::i18n::tr;
 
 const ARCHIVE_EXTS: &[&str] = &[".zip", ".7z", ".tar", ".gz", ".tgz", ".zpk"];
+const LEGACY_EXTS: &[&str] = &[".zip", ".7z", ".tar", ".gz", ".tgz", ".nrar", ".zpk"];
 const WM_PROG_UPDATE: u32 = WM_APP + 2;
 
 unsafe fn set_reg_sz(subkey: &str, name: Option<&str>, val: &str) -> io::Result<()> {
@@ -65,8 +69,23 @@ unsafe fn set_reg_sz(subkey: &str, name: Option<&str>, val: &str) -> io::Result<
     Ok(())
 }
 
+unsafe fn cleanup_legacy_newrar() {
+    for target in ["*", "Directory"] {
+        let key = to_wide(&format!("Software\\Classes\\{target}\\shell\\NewRAR"));
+        let _ = RegDeleteTreeW(HKEY_CURRENT_USER, key.as_ptr());
+    }
+    for ext in LEGACY_EXTS {
+        let key = to_wide(&format!("Software\\Classes\\SystemFileAssociations\\{ext}\\shell\\NewRAR"));
+        let _ = RegDeleteTreeW(HKEY_CURRENT_USER, key.as_ptr());
+    }
+    let uninst = to_wide("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\NewRAR");
+    let _ = RegDeleteTreeW(HKEY_CURRENT_USER, uninst.as_ptr());
+}
+
 unsafe fn register_cascade(root: &str, exe: &str, items: &[(&str, &str, &str)]) -> io::Result<()> {
     let base = format!("Software\\Classes\\{root}\\shell\\ZPack");
+    let base_w = to_wide(&base);
+    let _ = RegDeleteTreeW(HKEY_CURRENT_USER, base_w.as_ptr());
     set_reg_sz(&base, Some("MUIVerb"), "ZPack")?;
     set_reg_sz(&base, Some("SubCommands"), "")?;
     set_reg_sz(&base, Some("Icon"), &format!("{exe},0"))?;
@@ -96,6 +115,7 @@ pub fn install_context_menu() -> io::Result<()> {
         ("05_test", s.ctx_test, "--ctx-test \"%1\""),
     ];
     unsafe {
+        cleanup_legacy_newrar();
         for target in ["*", "Directory"] {
             register_cascade(target, &exe, &pack_items)?;
         }
@@ -109,6 +129,7 @@ pub fn install_context_menu() -> io::Result<()> {
 
 pub fn uninstall_context_menu() -> io::Result<()> {
     unsafe {
+        cleanup_legacy_newrar();
         for target in ["*", "Directory"] {
             let key = to_wide(&format!("Software\\Classes\\{target}\\shell\\ZPack"));
             let _ = RegDeleteTreeW(HKEY_CURRENT_USER, key.as_ptr());
@@ -157,6 +178,7 @@ enum ProgMsg {
 struct ProgState {
     label: HWND,
     bar: HWND,
+    br_bg: HBRUSH,
     marquee: bool,
     rx: Receiver<ProgMsg>,
     result: Option<Result<Option<String>, String>>,
@@ -171,6 +193,13 @@ unsafe extern "system" fn prog_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ProgState;
     let s = tr();
     match msg {
+        WM_CTLCOLORSTATIC if !ptr.is_null() => {
+            let st = &*ptr;
+            let hdc = wp as HDC;
+            SetTextColor(hdc, COL_TEXT);
+            SetBkColor(hdc, COL_BG);
+            st.br_bg as LRESULT
+        }
         WM_PROG_UPDATE if !ptr.is_null() => {
             let st = &mut *ptr;
             while let Ok(m) = st.rx.try_recv() {
@@ -227,6 +256,7 @@ where
 
         let hinst = GetModuleHandleW(null());
         let cls = to_wide("ZPackProgWnd");
+        let br_bg = CreateSolidBrush(COL_BG);
         let wc = WNDCLASSW {
             style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(prog_wnd_proc),
@@ -238,13 +268,13 @@ where
                 if ic.is_null() { LoadIconW(null_mut(), IDI_APPLICATION) } else { ic }
             },
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
-            hbrBackground: (COLOR_BTNFACE + 1) as _,
+            hbrBackground: br_bg,
             lpszMenuName: null(),
             lpszClassName: cls.as_ptr(),
         };
         RegisterClassW(&wc);
 
-        let (win_w, win_h) = (440, 128);
+        let (win_w, win_h) = (460, 134);
         let x = (GetSystemMetrics(SM_CXSCREEN) - win_w) / 2;
         let y = (GetSystemMetrics(SM_CYSCREEN) - win_h) / 2;
         let tw = to_wide(title);
@@ -255,30 +285,31 @@ where
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
             x, y, win_w, win_h, null_mut(), null_mut(), hinst, null(),
         );
+        enable_dark_titlebar(hwnd);
 
         let font_name = to_wide("Segoe UI");
         let font: HFONT = CreateFontW(
-            -14, 0, 0, 0, FW_NORMAL as i32, 0, 0, 0, DEFAULT_CHARSET as u32,
+            -15, 0, 0, 0, FW_NORMAL as i32, 0, 0, 0, DEFAULT_CHARSET as u32,
             0, 0, 0, (DEFAULT_PITCH | FF_DONTCARE) as u32, font_name.as_ptr(),
         );
         let st_cls = to_wide("STATIC");
         let init_lbl = to_wide(s.prog_preparing);
         let label = CreateWindowExW(
             0, st_cls.as_ptr(), init_lbl.as_ptr(),
-            WS_CHILD | WS_VISIBLE | 0x000C | 0x8000, // SS_LEFTNOWORDWRAP | SS_PATHELLIPSIS
-            16, 16, 396, 22, hwnd, null_mut(), hinst, null(),
+            WS_CHILD | WS_VISIBLE | 0x000C | 0x8000,
+            18, 18, 412, 22, hwnd, null_mut(), hinst, null(),
         );
         SendMessageW(label, WM_SETFONT, font as WPARAM, 1);
 
         let bar = CreateWindowExW(
             0, PROGRESS_CLASSW, null(),
             WS_CHILD | WS_VISIBLE | PBS_SMOOTH,
-            16, 48, 396, 24, hwnd, null_mut(), hinst, null(),
+            18, 52, 412, 22, hwnd, null_mut(), hinst, null(),
         );
         SendMessageW(bar, PBM_SETRANGE32, 0, 1000);
 
         let (tx, rx) = mpsc::channel();
-        let mut state = Box::new(ProgState { label, bar, marquee: false, rx, result: None });
+        let mut state = Box::new(ProgState { label, bar, br_bg, marquee: false, rx, result: None });
         let st_ptr: *mut ProgState = &mut *state;
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, st_ptr as isize);
 
@@ -303,6 +334,8 @@ where
             DispatchMessageW(&msg);
         }
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        DeleteObject(font);
+        DeleteObject(br_bg);
         state.result.unwrap_or(Ok(None))
     }
 }
