@@ -16,10 +16,10 @@ path = "src/bin/setup.rs"
 required-features = ["installer"]
 
 [dependencies]
-flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 tar = "0.4"
-zip = { version = "2", default-features = false, features = ["deflate"] }
-sevenz-rust = { version = "0.6", default-features = false, features = ["compress"] }
+zip = { version = "2", default-features = false, features = ["deflate-flate2", "flate2"] }
+sevenz-rust2 = { version = "0.27", default-features = false, features = ["compress", "bzip2", "deflate", "ppmd"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [

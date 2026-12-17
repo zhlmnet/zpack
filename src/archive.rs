@@ -359,12 +359,11 @@ pub fn list(archive: &Path) -> io::Result<Vec<EntryInfo>> {
         Format::Tar => list_tar(BufReader::with_capacity(io_buf, File::open(archive)?)),
         Format::TarGz => list_tar(MultiGzDecoder::new(BufReader::with_capacity(io_buf, File::open(archive)?))),
         Format::SevenZ => {
-            let f = File::open(archive)?;
-            let len = f.metadata()?.len();
-            let r = sevenz_rust::SevenZReader::new(f, len, sevenz_rust::Password::empty())
+            let mut f = BufReader::with_capacity(io_buf, File::open(archive)?);
+            let arc = sevenz_rust2::Archive::read(&mut f, &sevenz_rust2::Password::empty())
                 .map_err(io::Error::other)?;
             let mut res = Vec::new();
-            for e in &r.archive().files {
+            for e in &arc.files {
                 if e.is_directory { continue; }
                 res.push(EntryInfo {
                     name: e.name.clone(),
@@ -634,6 +633,13 @@ fn extract_tar<R: Read>(
     Ok(st)
 }
 
+fn map_sz_err(e: sevenz_rust2::Error) -> io::Error {
+    match e {
+        sevenz_rust2::Error::Io(io_err, _) => io_err,
+        other => io::Error::other(other),
+    }
+}
+
 fn extract_7z(
     archive: &Path,
     dest: &Path,
@@ -642,34 +648,159 @@ fn extract_7z(
     budget: MemBudget,
     cb: &mut dyn FnMut(u64, u64, &str) -> bool,
 ) -> io::Result<Stats> {
-    let f = File::open(archive)?;
-    let len = f.metadata()?.len();
-    let mut r = sevenz_rust::SevenZReader::new(f, len, sevenz_rust::Password::empty())
-        .map_err(io::Error::other)?;
-    let total: u64 = r.archive().files.iter().filter(|e| !e.is_directory).map(|e| e.size).sum();
-    let mut buf = vec![0u8; budget.io_buf];
-    let mut st = Stats::default();
-    let mut done = 0u64;
-    r.for_each_entries(|entry, reader| {
-        if entry.is_directory { return Ok(true); }
-        let safe_rel = sanitize_rel_path(Path::new(&entry.name));
-        if safe_rel.is_empty() { return Ok(true); }
-        let n = if test_only {
-            drain_stream(reader, &mut buf, &mut done, total, &safe_rel, cb)
-        } else {
-            let out_p = target_path(dest, &safe_rel, flat);
-            write_extracted_file(reader, &out_p, &mut buf, &mut done, total, &safe_rel, cb)
+    let password = sevenz_rust2::Password::empty();
+    let mut f = BufReader::with_capacity(budget.io_buf, File::open(archive)?);
+    let arc = sevenz_rust2::Archive::read(&mut f, &password).map_err(map_sz_err)?;
+    let total: u64 = arc.files.iter().filter(|e| !e.is_directory).map(|e| e.size).sum();
+    let block_count = arc.blocks.len();
+
+    // Single-block (solid) or single-threaded: use ArchiveReader with multi-threaded LZMA2 decoding.
+    if block_count <= 1 || budget.threads <= 1 {
+        let mut r = sevenz_rust2::ArchiveReader::from_archive(arc, f, password);
+        r.set_thread_count(budget.threads as u32);
+        let mut buf = vec![0u8; budget.io_buf];
+        let mut st = Stats::default();
+        let mut done = 0u64;
+        r.for_each_entries(|entry, reader| {
+            if entry.is_directory { return Ok(true); }
+            let safe_rel = sanitize_rel_path(Path::new(&entry.name));
+            if safe_rel.is_empty() { return Ok(true); }
+            let n = if test_only {
+                drain_stream(reader, &mut buf, &mut done, total, &safe_rel, cb)
+            } else {
+                let out_p = target_path(dest, &safe_rel, flat);
+                write_extracted_file(reader, &out_p, &mut buf, &mut done, total, &safe_rel, cb)
+            }
+            .map_err(|e| sevenz_rust2::Error::Io(e, entry.name.clone().into()))?;
+            st.orig_bytes += n;
+            st.files += 1;
+            Ok(true)
+        })
+        .map_err(map_sz_err)?;
+        return Ok(st);
+    }
+
+    // Multi-block (non-solid or multi-solid-block): decode independent blocks in parallel.
+    drop(f);
+    let n_workers = budget.threads.min(block_count);
+    let per_block_threads = (budget.threads / n_workers).max(1) as u32;
+    let next_block = AtomicUsize::new(0);
+    let done_bytes = AtomicU64::new(0);
+    let file_count = AtomicUsize::new(0);
+    let active = AtomicUsize::new(n_workers);
+    let cancelled = AtomicBool::new(false);
+    let first_err: Mutex<Option<io::Error>> = Mutex::new(None);
+    let cur_name: Mutex<String> = Mutex::new(String::new());
+
+    thread::scope(|s| {
+        for _ in 0..n_workers {
+            s.spawn(|| {
+                let mut src = match File::open(archive) {
+                    Ok(file) => BufReader::with_capacity(budget.io_buf, file),
+                    Err(e) => {
+                        let mut g = first_err.lock().unwrap();
+                        if g.is_none() { *g = Some(e); }
+                        cancelled.store(true, Ordering::Relaxed);
+                        active.fetch_sub(1, Ordering::Release);
+                        return;
+                    }
+                };
+                let mut buf = vec![0u8; budget.io_buf];
+                loop {
+                    if cancelled.load(Ordering::Relaxed) { break; }
+                    let block_idx = next_block.fetch_add(1, Ordering::Relaxed);
+                    if block_idx >= block_count { break; }
+
+                    let dec = sevenz_rust2::BlockDecoder::new(
+                        per_block_threads,
+                        block_idx,
+                        &arc,
+                        &password,
+                        &mut src,
+                    );
+                    let res = dec.for_each_entries(&mut |entry, reader| {
+                        if cancelled.load(Ordering::Relaxed) {
+                            return Err(sevenz_rust2::Error::Io(
+                                io::Error::new(io::ErrorKind::Interrupted, "cancelled"),
+                                entry.name.clone().into(),
+                            ));
+                        }
+                        if entry.is_directory { return Ok(true); }
+                        let safe_rel = sanitize_rel_path(Path::new(&entry.name));
+                        if safe_rel.is_empty() { return Ok(true); }
+                        if let Ok(mut nm) = cur_name.try_lock() {
+                            *nm = safe_rel.clone();
+                        }
+                        let mut local_done = 0u64;
+                        let mut wrapped_cb = |d: u64, _tot: u64, _name: &str| -> bool {
+                            if cancelled.load(Ordering::Relaxed) { return false; }
+                            let delta = d.saturating_sub(local_done);
+                            local_done = d;
+                            if delta > 0 {
+                                done_bytes.fetch_add(delta, Ordering::Relaxed);
+                            }
+                            !cancelled.load(Ordering::Relaxed)
+                        };
+                        let mut scratch_done = 0u64;
+                        let io_res = if test_only {
+                            drain_stream(reader, &mut buf, &mut scratch_done, total, &safe_rel, &mut wrapped_cb)
+                        } else {
+                            let out_p = target_path(dest, &safe_rel, flat);
+                            write_extracted_file(reader, &out_p, &mut buf, &mut scratch_done, total, &safe_rel, &mut wrapped_cb)
+                        };
+                        io_res.map_err(|e| sevenz_rust2::Error::Io(e, entry.name.clone().into()))?;
+                        file_count.fetch_add(1, Ordering::Relaxed);
+                        Ok(true)
+                    });
+                    if let Err(e) = res {
+                        let mut g = first_err.lock().unwrap();
+                        if g.is_none() { *g = Some(map_sz_err(e)); }
+                        cancelled.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                }
+                active.fetch_sub(1, Ordering::Release);
+            });
         }
-        .map_err(|e| sevenz_rust::Error::Io(e, entry.name.clone().into()))?;
-        st.orig_bytes += n;
-        st.files += 1;
-        Ok(true)
+
+        while active.load(Ordering::Acquire) > 0 {
+            let d = done_bytes.load(Ordering::Relaxed);
+            let nm = cur_name.lock().map(|g| g.clone()).unwrap_or_default();
+            if !cb(d, total, &nm) {
+                cancelled.store(true, Ordering::Relaxed);
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(25));
+        }
+        let nm = cur_name.lock().map(|g| g.clone()).unwrap_or_default();
+        let _ = cb(done_bytes.load(Ordering::Relaxed), total, &nm);
+    });
+
+    if let Some(e) = first_err.into_inner().unwrap() {
+        return Err(e);
+    }
+
+    // Create empty non-directory files that have no compression block.
+    let mut empty_files = 0usize;
+    for (idx, entry) in arc.files.iter().enumerate() {
+        if entry.is_directory || arc.stream_map.file_block_index[idx].is_some() {
+            continue;
+        }
+        let safe_rel = sanitize_rel_path(Path::new(&entry.name));
+        if safe_rel.is_empty() { continue; }
+        if !test_only {
+            let out_p = target_path(dest, &safe_rel, flat);
+            if let Some(p) = out_p.parent() { fs::create_dir_all(p)?; }
+            File::create(&out_p)?;
+        }
+        empty_files += 1;
+    }
+
+    Ok(Stats {
+        files: file_count.load(Ordering::Relaxed) + empty_files,
+        orig_bytes: done_bytes.load(Ordering::Relaxed),
+        packed_bytes: 0,
     })
-    .map_err(|e| match e {
-        sevenz_rust::Error::Io(io_err, _) => io_err,
-        other => io::Error::other(other),
-    })?;
-    Ok(st)
 }
 
 pub fn compress(archive: &Path, inputs: &[PathBuf], store_only: bool) -> io::Result<Stats> {
@@ -693,7 +824,7 @@ pub fn compress_with_progress(
             let par = ParGzWriter::new(BufWriter::with_capacity(budget.io_buf, File::create(archive)?), lvl, budget);
             compress_tar_gz(par, inputs, archive, cb)
         }
-        Format::SevenZ => compress_7z(archive, inputs, cb),
+        Format::SevenZ => compress_7z(archive, inputs, budget, cb),
     };
     if res.is_err() {
         let _ = fs::remove_file(archive);
@@ -868,6 +999,7 @@ fn compress_tar_gz<W: Write>(
 fn compress_7z(
     archive: &Path,
     inputs: &[PathBuf],
+    budget: MemBudget,
     cb: &mut dyn FnMut(u64, u64, &str) -> bool,
 ) -> io::Result<Stats> {
     let mut files = Vec::new();
@@ -876,16 +1008,26 @@ fn compress_7z(
         collect_files(inp, base, &mut files)?;
     }
     let total: u64 = files.iter().map(|f| f.2).sum();
-    let mut sz = sevenz_rust::SevenZWriter::create(archive).map_err(io::Error::other)?;
+    let out = BufWriter::with_capacity(budget.io_buf, File::create(archive)?);
+    let mut sz = sevenz_rust2::ArchiveWriter::new(out).map_err(map_sz_err)?;
+    if budget.threads > 1 {
+        let chunk = (budget.io_buf as u64 * 16).max(4 * 1024 * 1024);
+        let opts = sevenz_rust2::encoder_options::Lzma2Options::from_level_mt(
+            5,
+            budget.threads as u32,
+            chunk,
+        );
+        sz.set_content_methods(vec![opts.into()]);
+    }
     let mut st = Stats::default();
     let mut done = 0u64;
     for (disk, name, len) in files {
         if !cb(done, total, &name) {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
         }
-        let f = File::open(&disk)?;
-        let entry = sevenz_rust::SevenZArchiveEntry::from_path(&disk, name.clone());
-        sz.push_archive_entry(entry, Some(f)).map_err(io::Error::other)?;
+        let f = BufReader::with_capacity(budget.io_buf, File::open(&disk)?);
+        let entry = sevenz_rust2::ArchiveEntry::from_path(&disk, name.clone());
+        sz.push_archive_entry(entry, Some(f)).map_err(map_sz_err)?;
         st.orig_bytes += len;
         done += len;
         st.files += 1;
@@ -893,7 +1035,7 @@ fn compress_7z(
             return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
         }
     }
-    sz.finish().map_err(io::Error::other)?;
+    sz.finish()?;
     st.packed_bytes = fs::metadata(archive).map(|m| m.len()).unwrap_or(0);
     Ok(st)
 }
