@@ -382,12 +382,21 @@ where
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        let was_cancelled = cancel.load(Ordering::Relaxed) && state.result.is_none();
         cancel.store(true, Ordering::Relaxed);
+        let deadline = Instant::now() + Duration::from_millis(400);
+        while !worker.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(15));
+        }
+        if !worker.is_finished() {
+            // Force immediate process exit so Windows releases all open file handles at once.
+            std::process::exit(0);
+        }
         let _ = worker.join();
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         DeleteObject(font);
         DeleteObject(br_bg);
-        if cancel.load(Ordering::Relaxed) && state.result.is_none() {
+        if was_cancelled {
             Ok(None)
         } else {
             state.result.unwrap_or(Ok(None))
@@ -449,6 +458,7 @@ pub fn handle_ctx_action(action: &str, target: &Path) {
         }
         "--ctx-extract-here" => {
             let dest = archive::smart_extract_dir(&target_buf, &parent);
+            let created_sub = dest != parent && !dest.exists();
             let title = if dest != parent {
                 format!("{} {stem}\\", s.prog_extract_smart)
             } else {
@@ -457,16 +467,27 @@ pub fn handle_ctx_action(action: &str, target: &Path) {
             run_with_progress(&title, move |cb| {
                 match archive::extract_with_progress(&target_buf, &dest, false, false, cb) {
                     Ok(_) => Ok(None),
-                    Err(e) => map_op_err(s.msg_extract_err, e),
+                    Err(e) => {
+                        if created_sub && e.kind() == io::ErrorKind::Interrupted {
+                            let _ = std::fs::remove_dir_all(&dest);
+                        }
+                        map_op_err(s.msg_extract_err, e)
+                    }
                 }
             })
         }
         "--ctx-extract-sub" => {
             let dest = parent.join(&stem);
+            let created_sub = !dest.exists();
             run_with_progress(&format!("{} {stem}\\", s.prog_extract_to), move |cb| {
                 match archive::extract_with_progress(&target_buf, &dest, false, false, cb) {
                     Ok(_) => Ok(None),
-                    Err(e) => map_op_err(s.msg_extract_err, e),
+                    Err(e) => {
+                        if created_sub && e.kind() == io::ErrorKind::Interrupted {
+                            let _ = std::fs::remove_dir_all(&dest);
+                        }
+                        map_op_err(s.msg_extract_err, e)
+                    }
                 }
             })
         }

@@ -1,8 +1,9 @@
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
+use std::thread;
 
-use crate::archive::{EntryInfo, Stats};
+use crate::archive::{worker_threads, EntryInfo, Stats};
 
 pub const MAGIC: &[u8; 5] = b"ZPK\x01\x01";
 const CHUNK_SIZE: usize = 65536;
@@ -152,22 +153,6 @@ fn lz_decompress(src: &[u8], dst: &mut [u8]) -> io::Result<()> {
     Ok(())
 }
 
-struct WorkBufs {
-    raw: Box<[u8; CHUNK_SIZE]>,
-    comp: Box<[u8; CHUNK_SIZE]>,
-    ht: Box<[u16; HASH_SIZE]>,
-}
-
-impl WorkBufs {
-    fn new() -> Self {
-        Self {
-            raw: vec![0u8; CHUNK_SIZE].into_boxed_slice().try_into().unwrap(),
-            comp: vec![0u8; CHUNK_SIZE].into_boxed_slice().try_into().unwrap(),
-            ht: vec![0u16; HASH_SIZE].into_boxed_slice().try_into().unwrap(),
-        }
-    }
-}
-
 pub fn sanitize_rel_path(p: &Path) -> String {
     p.components()
         .filter_map(|c| match c {
@@ -208,7 +193,6 @@ fn pack_one<W: Write>(
     disk_path: &Path,
     arch_name: &str,
     compress: bool,
-    bufs: &mut WorkBufs,
     done: &mut u64,
     total: u64,
     cb: &mut dyn FnMut(u64, u64, &str) -> bool,
@@ -222,35 +206,84 @@ fn pack_one<W: Write>(
     w.write_all(&(nb.len() as u16).to_le_bytes())?;
     w.write_all(nb)?;
 
+    let batch_cap = if compress { worker_threads() } else { 1 };
     let (mut orig, mut packed, mut crc) = (0u64, 0u64, 0u32);
+    let mut raw_batch: Vec<Vec<u8>> = Vec::with_capacity(batch_cap);
+
     loop {
-        let mut n = 0;
-        while n < CHUNK_SIZE {
-            let r = f.read(&mut bufs.raw[n..])?;
-            if r == 0 { break; }
-            n += r;
+        if !cb(*done, total, arch_name) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
         }
-        if n == 0 { break; }
-        orig += n as u64;
-        *done += n as u64;
-        crc = crc32_update(crc, &bufs.raw[..n]);
-        w.write_all(&(n as u32).to_le_bytes())?;
-        if compress {
-            if let Some(clen) = lz_compress(&bufs.raw[..n], &mut *bufs.comp, &mut *bufs.ht) {
+        raw_batch.clear();
+        for _ in 0..batch_cap {
+            let mut chunk = vec![0u8; CHUNK_SIZE];
+            let mut n = 0;
+            while n < CHUNK_SIZE {
+                let r = f.read(&mut chunk[n..])?;
+                if r == 0 { break; }
+                n += r;
+            }
+            if n == 0 { break; }
+            chunk.truncate(n);
+            raw_batch.push(chunk);
+        }
+        if raw_batch.is_empty() { break; }
+
+        let encoded: Vec<(u8, Vec<u8>)> = if compress && raw_batch.len() > 1 {
+            thread::scope(|s| {
+                let handles: Vec<_> = raw_batch
+                    .iter()
+                    .map(|raw| {
+                        s.spawn(move || {
+                            let mut comp = vec![0u8; CHUNK_SIZE];
+                            let mut ht = vec![0u16; HASH_SIZE].into_boxed_slice();
+                            let ht_arr: &mut [u16; HASH_SIZE] = (&mut *ht).try_into().unwrap();
+                            if let Some(clen) = lz_compress(raw, &mut comp, ht_arr) {
+                                comp.truncate(clen);
+                                (1u8, comp)
+                            } else {
+                                (0u8, Vec::new())
+                            }
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            })
+        } else {
+            let mut comp = vec![0u8; CHUNK_SIZE];
+            let mut ht = vec![0u16; HASH_SIZE].into_boxed_slice();
+            let ht_arr: &mut [u16; HASH_SIZE] = (&mut *ht).try_into().unwrap();
+            raw_batch
+                .iter()
+                .map(|raw| {
+                    if compress {
+                        if let Some(clen) = lz_compress(raw, &mut comp, ht_arr) {
+                            return (1u8, comp[..clen].to_vec());
+                        }
+                    }
+                    (0u8, Vec::new())
+                })
+                .collect()
+        };
+
+        for (raw, (flag, comp)) in raw_batch.iter().zip(encoded.iter()) {
+            let n = raw.len();
+            orig += n as u64;
+            *done += n as u64;
+            crc = crc32_update(crc, raw);
+            w.write_all(&(n as u32).to_le_bytes())?;
+            if *flag == 1 {
                 w.write_all(&[1u8])?;
-                w.write_all(&(clen as u32).to_le_bytes())?;
-                w.write_all(&bufs.comp[..clen])?;
-                packed += clen as u64;
-                if !cb(*done, total, arch_name) {
-                    return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
-                }
-                continue;
+                w.write_all(&(comp.len() as u32).to_le_bytes())?;
+                w.write_all(comp)?;
+                packed += comp.len() as u64;
+            } else {
+                w.write_all(&[0u8])?;
+                w.write_all(&(n as u32).to_le_bytes())?;
+                w.write_all(raw)?;
+                packed += n as u64;
             }
         }
-        w.write_all(&[0u8])?;
-        w.write_all(&(n as u32).to_le_bytes())?;
-        w.write_all(&bufs.raw[..n])?;
-        packed += n as u64;
         if !cb(*done, total, arch_name) {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
         }
@@ -277,7 +310,6 @@ fn walk_pack<W: Write>(
     root: &Path,
     base: &Path,
     compress: bool,
-    bufs: &mut WorkBufs,
     st: &mut Stats,
     done: &mut u64,
     total: u64,
@@ -287,13 +319,13 @@ fn walk_pack<W: Write>(
     if meta.is_file() {
         let rel = root.strip_prefix(base).unwrap_or(root);
         let name = sanitize_rel_path(rel);
-        let (o, p) = pack_one(w, root, &name, compress, bufs, done, total, cb)?;
+        let (o, p) = pack_one(w, root, &name, compress, done, total, cb)?;
         st.files += 1;
         st.orig_bytes += o;
         st.packed_bytes += p;
     } else if meta.is_dir() {
         for e in fs::read_dir(root)? {
-            walk_pack(w, &e?.path(), base, compress, bufs, st, done, total, cb)?;
+            walk_pack(w, &e?.path(), base, compress, st, done, total, cb)?;
         }
     }
     Ok(())
@@ -310,12 +342,11 @@ pub fn compress_with_progress(
     let res = (|| -> io::Result<Stats> {
         let mut w = BufWriter::with_capacity(CHUNK_SIZE, File::create(archive)?);
         w.write_all(MAGIC)?;
-        let mut bufs = WorkBufs::new();
         let mut st = Stats::default();
         let mut done = 0u64;
         for inp in inputs {
             let base = inp.parent().unwrap_or_else(|| Path::new(""));
-            walk_pack(&mut w, inp, base, compress_flag, &mut bufs, &mut st, &mut done, total, cb)?;
+            walk_pack(&mut w, inp, base, compress_flag, &mut st, &mut done, total, cb)?;
         }
         w.write_all(&[0u8])?;
         w.flush()?;
@@ -369,10 +400,10 @@ pub fn extract_with_progress(
     let total = f.metadata().map(|m| m.len()).unwrap_or(0);
     let mut r = BufReader::with_capacity(CHUNK_SIZE, f);
     verify_magic(&mut r)?;
-    let mut bufs = WorkBufs::new();
     let mut name_buf = Vec::with_capacity(256);
     let base_dir = dest.unwrap_or_else(|| Path::new("."));
     let mut st = Stats::default();
+    let batch_cap = worker_threads();
 
     loop {
         let tag = read_u8(&mut r)?;
@@ -382,6 +413,10 @@ pub fn extract_with_progress(
         name_buf.resize(nlen, 0);
         r.read_exact(&mut name_buf)?;
         let safe_rel = sanitize_rel_path(Path::new(String::from_utf8_lossy(&name_buf).as_ref()));
+
+        if !cb(st.packed_bytes.min(total), total, &safe_rel) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+        }
 
         let out_path = if test_only {
             None
@@ -400,54 +435,97 @@ pub fn extract_with_progress(
         };
 
         let mut crc = 0u32;
-        let mut cancelled = false;
-        loop {
-            let raw_len = read_u32(&mut r)? as usize;
-            if raw_len == 0 { break; }
-            if raw_len > CHUNK_SIZE {
-                drop(out_file);
-                if let Some(p) = &out_path { let _ = fs::remove_file(p); }
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "chunk too large"));
+        let mut file_done = false;
+        let mut batch: Vec<(usize, u8, Vec<u8>)> = Vec::with_capacity(batch_cap);
+
+        let loop_res: io::Result<()> = (|| {
+            while !file_done {
+                if !cb(st.packed_bytes.min(total), total, &safe_rel) {
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+                }
+                batch.clear();
+                for _ in 0..batch_cap {
+                    let raw_len = read_u32(&mut r)? as usize;
+                    if raw_len == 0 {
+                        file_done = true;
+                        break;
+                    }
+                    if raw_len > CHUNK_SIZE {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, "chunk too large"));
+                    }
+                    let flag = read_u8(&mut r)?;
+                    let comp_len = read_u32(&mut r)? as usize;
+                    if comp_len > CHUNK_SIZE {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, "comp chunk too large"));
+                    }
+                    let mut buf = vec![0u8; comp_len];
+                    r.read_exact(&mut buf)?;
+                    batch.push((raw_len, flag, buf));
+                }
+                if batch.is_empty() { break; }
+
+                let decoded: Vec<io::Result<(Vec<u8>, u64)>> = if batch.len() > 1 {
+                    thread::scope(|s| {
+                        let handles: Vec<_> = batch
+                            .iter()
+                            .map(|(raw_len, flag, comp)| {
+                                s.spawn(move || {
+                                    let clen = comp.len() as u64;
+                                    if *flag == 0 {
+                                        Ok((comp.clone(), clen))
+                                    } else {
+                                        let mut out = vec![0u8; *raw_len];
+                                        lz_decompress(comp, &mut out)?;
+                                        Ok((out, clen))
+                                    }
+                                })
+                            })
+                            .collect();
+                        handles.into_iter().map(|h| h.join().unwrap()).collect()
+                    })
+                } else {
+                    batch
+                        .iter()
+                        .map(|(raw_len, flag, comp)| {
+                            let clen = comp.len() as u64;
+                            if *flag == 0 {
+                                Ok((comp.clone(), clen))
+                            } else {
+                                let mut out = vec![0u8; *raw_len];
+                                lz_decompress(comp, &mut out)?;
+                                Ok((out, clen))
+                            }
+                        })
+                        .collect()
+                };
+
+                for item in decoded {
+                    let (data, clen) = item?;
+                    crc = crc32_update(crc, &data);
+                    st.orig_bytes += data.len() as u64;
+                    st.packed_bytes += clen;
+                    if let Some(ref mut w) = out_file { w.write_all(&data)?; }
+                }
+                if !cb(st.packed_bytes.min(total), total, &safe_rel) {
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+                }
             }
-            let flag = read_u8(&mut r)?;
-            let comp_len = read_u32(&mut r)? as usize;
-            if comp_len > CHUNK_SIZE {
-                drop(out_file);
-                if let Some(p) = &out_path { let _ = fs::remove_file(p); }
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "comp chunk too large"));
+            let expected = read_u32(&mut r)?;
+            if crc != expected {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("CRC mismatch: {safe_rel}"),
+                ));
             }
-            let data = if flag == 0 {
-                r.read_exact(&mut bufs.raw[..raw_len])?;
-                &bufs.raw[..raw_len]
-            } else {
-                r.read_exact(&mut bufs.comp[..comp_len])?;
-                lz_decompress(&bufs.comp[..comp_len], &mut bufs.raw[..raw_len])?;
-                &bufs.raw[..raw_len]
-            };
-            crc = crc32_update(crc, data);
-            st.orig_bytes += raw_len as u64;
-            st.packed_bytes += comp_len as u64;
-            if let Some(ref mut w) = out_file { w.write_all(data)?; }
-            if !cb(st.packed_bytes.min(total), total, &safe_rel) {
-                cancelled = true;
-                break;
-            }
-        }
-        if cancelled {
-            drop(out_file);
+            if let Some(ref mut w) = out_file { w.flush()?; }
+            Ok(())
+        })();
+
+        drop(out_file);
+        if let Err(e) = loop_res {
             if let Some(p) = &out_path { let _ = fs::remove_file(p); }
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+            return Err(e);
         }
-        let expected = read_u32(&mut r)?;
-        if crc != expected {
-            drop(out_file);
-            if let Some(p) = &out_path { let _ = fs::remove_file(p); }
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("CRC mismatch: {safe_rel}"),
-            ));
-        }
-        if let Some(mut w) = out_file { w.flush()?; }
         st.files += 1;
     }
     Ok(st)

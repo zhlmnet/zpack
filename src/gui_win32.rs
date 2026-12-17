@@ -881,5 +881,6 @@ pub fn run(initial: Option<PathBuf>) {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        std::process::exit(0);
     }
 }
