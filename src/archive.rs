@@ -1,0 +1,343 @@
+use std::fs::{self, File};
+use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
+
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use flate2::Compression;
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipArchive, ZipWriter};
+
+use crate::nrar::{self, sanitize_rel_path};
+
+const IO_BUF: usize = 65536;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Format {
+    Zip,
+    SevenZ,
+    TarGz,
+    Tar,
+    Nrar,
+}
+
+impl Format {
+    pub fn from_path(p: &Path) -> Option<Self> {
+        let name = p.file_name()?.to_string_lossy().to_ascii_lowercase();
+        if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
+            Some(Self::TarGz)
+        } else if name.ends_with(".zip") {
+            Some(Self::Zip)
+        } else if name.ends_with(".7z") {
+            Some(Self::SevenZ)
+        } else if name.ends_with(".tar") {
+            Some(Self::Tar)
+        } else if name.ends_with(".nrar") {
+            Some(Self::Nrar)
+        } else {
+            None
+        }
+    }
+
+    pub fn detect(p: &Path) -> io::Result<Self> {
+        if let Ok(mut f) = File::open(p) {
+            let mut hdr = [0u8; 6];
+            if let Ok(n) = f.read(&mut hdr) {
+                if n >= 5 && &hdr[..5] == nrar::MAGIC { return Ok(Self::Nrar); }
+                if n >= 4 && &hdr[..4] == b"PK\x03\x04" { return Ok(Self::Zip); }
+                if n >= 6 && &hdr[..6] == b"7z\xBC\xAF\x27\x1C" { return Ok(Self::SevenZ); }
+                if n >= 2 && hdr[0] == 0x1F && hdr[1] == 0x8B { return Ok(Self::TarGz); }
+            }
+        }
+        Self::from_path(p).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "unsupported archive format")
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct EntryInfo {
+    pub name: String,
+    pub orig_size: u64,
+    pub packed_size: u64,
+    pub crc32: Option<u32>,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Stats {
+    pub files: usize,
+    pub orig_bytes: u64,
+    pub packed_bytes: u64,
+}
+
+fn copy_stream<R: Read + ?Sized, W: Write>(r: &mut R, w: &mut W, buf: &mut [u8]) -> io::Result<u64> {
+    let mut total = 0u64;
+    loop {
+        let n = r.read(buf)?;
+        if n == 0 { break; }
+        w.write_all(&buf[..n])?;
+        total += n as u64;
+    }
+    Ok(total)
+}
+
+fn drain_stream<R: Read + ?Sized>(r: &mut R, buf: &mut [u8]) -> io::Result<u64> {
+    let mut total = 0u64;
+    loop {
+        let n = r.read(buf)?;
+        if n == 0 { break; }
+        total += n as u64;
+    }
+    Ok(total)
+}
+
+fn target_path(dest: &Path, safe_rel: &str, flat: bool) -> PathBuf {
+    if flat {
+        dest.join(Path::new(safe_rel).file_name().unwrap_or_else(|| "file".as_ref()))
+    } else {
+        dest.join(safe_rel)
+    }
+}
+
+fn collect_files(root: &Path, base: &Path, out: &mut Vec<(PathBuf, String)>) -> io::Result<()> {
+    let meta = fs::symlink_metadata(root)?;
+    if meta.is_file() {
+        let rel = root.strip_prefix(base).unwrap_or(root);
+        let name = sanitize_rel_path(rel);
+        if !name.is_empty() {
+            out.push((root.to_path_buf(), name));
+        }
+    } else if meta.is_dir() {
+        for e in fs::read_dir(root)? {
+            collect_files(&e?.path(), base, out)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn list(archive: &Path) -> io::Result<Vec<EntryInfo>> {
+    match Format::detect(archive)? {
+        Format::Nrar => nrar::list(archive),
+        Format::Zip => {
+            let mut z = ZipArchive::new(BufReader::with_capacity(IO_BUF, File::open(archive)?))
+                .map_err(io::Error::other)?;
+            let mut res = Vec::with_capacity(z.len());
+            for i in 0..z.len() {
+                let f = z.by_index_raw(i).map_err(io::Error::other)?;
+                if f.is_dir() { continue; }
+                res.push(EntryInfo {
+                    name: f.name().to_string(),
+                    orig_size: f.size(),
+                    packed_size: f.compressed_size(),
+                    crc32: Some(f.crc32()),
+                });
+            }
+            Ok(res)
+        }
+        Format::Tar => list_tar(BufReader::with_capacity(IO_BUF, File::open(archive)?)),
+        Format::TarGz => list_tar(GzDecoder::new(BufReader::with_capacity(IO_BUF, File::open(archive)?))),
+        Format::SevenZ => {
+            let f = File::open(archive)?;
+            let len = f.metadata()?.len();
+            let r = sevenz_rust::SevenZReader::new(f, len, sevenz_rust::Password::empty())
+                .map_err(io::Error::other)?;
+            let mut res = Vec::new();
+            for e in &r.archive().files {
+                if e.is_directory { continue; }
+                res.push(EntryInfo {
+                    name: e.name.clone(),
+                    orig_size: e.size,
+                    packed_size: 0,
+                    crc32: if e.has_crc { Some(e.crc as u32) } else { None },
+                });
+            }
+            Ok(res)
+        }
+    }
+}
+
+fn list_tar<R: Read>(r: R) -> io::Result<Vec<EntryInfo>> {
+    let mut ar = tar::Archive::new(r);
+    let mut res = Vec::new();
+    for entry in ar.entries()? {
+        let e = entry?;
+        if !e.header().entry_type().is_file() { continue; }
+        let name = e.path()?.to_string_lossy().into_owned();
+        let size = e.size();
+        res.push(EntryInfo { name, orig_size: size, packed_size: size, crc32: None });
+    }
+    Ok(res)
+}
+
+pub fn extract(archive: &Path, dest: &Path, flat: bool, test_only: bool) -> io::Result<Stats> {
+    match Format::detect(archive)? {
+        Format::Nrar => nrar::extract(archive, Some(dest), flat, test_only),
+        Format::Zip => extract_zip(archive, dest, flat, test_only),
+        Format::Tar => extract_tar(BufReader::with_capacity(IO_BUF, File::open(archive)?), dest, flat, test_only),
+        Format::TarGz => extract_tar(
+            GzDecoder::new(BufReader::with_capacity(IO_BUF, File::open(archive)?)),
+            dest,
+            flat,
+            test_only,
+        ),
+        Format::SevenZ => extract_7z(archive, dest, flat, test_only),
+    }
+}
+
+fn extract_zip(archive: &Path, dest: &Path, flat: bool, test_only: bool) -> io::Result<Stats> {
+    let mut z = ZipArchive::new(BufReader::with_capacity(IO_BUF, File::open(archive)?))
+        .map_err(io::Error::other)?;
+    let mut buf = vec![0u8; IO_BUF];
+    let mut st = Stats::default();
+    for i in 0..z.len() {
+        let mut f = z.by_index(i).map_err(io::Error::other)?;
+        if f.is_dir() { continue; }
+        let safe_rel = sanitize_rel_path(Path::new(f.name()));
+        if safe_rel.is_empty() { continue; }
+        st.packed_bytes += f.compressed_size();
+        if test_only {
+            st.orig_bytes += drain_stream(&mut f, &mut buf)?;
+        } else {
+            let out_p = target_path(dest, &safe_rel, flat);
+            if let Some(p) = out_p.parent() { fs::create_dir_all(p)?; }
+            let mut w = BufWriter::with_capacity(IO_BUF, File::create(out_p)?);
+            st.orig_bytes += copy_stream(&mut f, &mut w, &mut buf)?;
+            w.flush()?;
+        }
+        st.files += 1;
+    }
+    Ok(st)
+}
+
+fn extract_tar<R: Read>(r: R, dest: &Path, flat: bool, test_only: bool) -> io::Result<Stats> {
+    let mut ar = tar::Archive::new(r);
+    let mut buf = vec![0u8; IO_BUF];
+    let mut st = Stats::default();
+    for entry in ar.entries()? {
+        let mut e = entry?;
+        if !e.header().entry_type().is_file() { continue; }
+        let safe_rel = sanitize_rel_path(&e.path()?);
+        if safe_rel.is_empty() { continue; }
+        if test_only {
+            st.orig_bytes += drain_stream(&mut e, &mut buf)?;
+        } else {
+            let out_p = target_path(dest, &safe_rel, flat);
+            if let Some(p) = out_p.parent() { fs::create_dir_all(p)?; }
+            let mut w = BufWriter::with_capacity(IO_BUF, File::create(out_p)?);
+            st.orig_bytes += copy_stream(&mut e, &mut w, &mut buf)?;
+            w.flush()?;
+        }
+        st.files += 1;
+    }
+    Ok(st)
+}
+
+fn extract_7z(archive: &Path, dest: &Path, flat: bool, test_only: bool) -> io::Result<Stats> {
+    let f = File::open(archive)?;
+    let len = f.metadata()?.len();
+    let mut r = sevenz_rust::SevenZReader::new(f, len, sevenz_rust::Password::empty())
+        .map_err(io::Error::other)?;
+    let mut buf = vec![0u8; IO_BUF];
+    let mut st = Stats::default();
+    r.for_each_entries(|entry, reader| {
+        if entry.is_directory { return Ok(true); }
+        let safe_rel = sanitize_rel_path(Path::new(&entry.name));
+        if safe_rel.is_empty() { return Ok(true); }
+        let n = if test_only {
+            drain_stream(reader, &mut buf)
+        } else {
+            let out_p = target_path(dest, &safe_rel, flat);
+            if let Some(p) = out_p.parent() { fs::create_dir_all(p)?; }
+            let mut w = BufWriter::with_capacity(IO_BUF, File::create(out_p)?);
+            let copied = copy_stream(reader, &mut w, &mut buf)?;
+            w.flush()?;
+            Ok(copied)
+        }
+        .map_err(|e| sevenz_rust::Error::Io(e, entry.name.clone().into()))?;
+        st.orig_bytes += n;
+        st.files += 1;
+        Ok(true)
+    })
+    .map_err(io::Error::other)?;
+    Ok(st)
+}
+
+pub fn compress(archive: &Path, inputs: &[PathBuf], store_only: bool) -> io::Result<Stats> {
+    let fmt = Format::from_path(archive).unwrap_or(Format::Zip);
+    match fmt {
+        Format::Nrar => nrar::compress(archive, inputs, !store_only),
+        Format::Zip => compress_zip(archive, inputs, store_only),
+        Format::Tar => compress_tar(BufWriter::with_capacity(IO_BUF, File::create(archive)?), inputs, archive),
+        Format::TarGz => {
+            let lvl = if store_only { Compression::none() } else { Compression::fast() };
+            let enc = GzEncoder::new(BufWriter::with_capacity(IO_BUF, File::create(archive)?), lvl);
+            compress_tar(enc, inputs, archive)
+        }
+        Format::SevenZ => compress_7z(archive, inputs),
+    }
+}
+
+fn compress_zip(archive: &Path, inputs: &[PathBuf], store_only: bool) -> io::Result<Stats> {
+    let mut files = Vec::new();
+    for inp in inputs {
+        let base = inp.parent().unwrap_or_else(|| Path::new(""));
+        collect_files(inp, base, &mut files)?;
+    }
+    let mut zw = ZipWriter::new(BufWriter::with_capacity(IO_BUF, File::create(archive)?));
+    let opts = SimpleFileOptions::default().compression_method(if store_only {
+        CompressionMethod::Stored
+    } else {
+        CompressionMethod::Deflated
+    });
+    let mut buf = vec![0u8; IO_BUF];
+    let mut st = Stats::default();
+    for (disk, name) in files {
+        zw.start_file(&name, opts).map_err(io::Error::other)?;
+        let mut r = BufReader::with_capacity(IO_BUF, File::open(&disk)?);
+        st.orig_bytes += copy_stream(&mut r, &mut zw, &mut buf)?;
+        st.files += 1;
+    }
+    zw.finish().map_err(io::Error::other)?;
+    st.packed_bytes = fs::metadata(archive).map(|m| m.len()).unwrap_or(0);
+    Ok(st)
+}
+
+fn compress_tar<W: Write>(w: W, inputs: &[PathBuf], archive: &Path) -> io::Result<Stats> {
+    let mut files = Vec::new();
+    for inp in inputs {
+        let base = inp.parent().unwrap_or_else(|| Path::new(""));
+        collect_files(inp, base, &mut files)?;
+    }
+    let mut tb = tar::Builder::new(w);
+    let mut st = Stats::default();
+    for (disk, name) in files {
+        let mut f = File::open(&disk)?;
+        st.orig_bytes += f.metadata()?.len();
+        tb.append_file(&name, &mut f)?;
+        st.files += 1;
+    }
+    tb.finish()?;
+    drop(tb);
+    st.packed_bytes = fs::metadata(archive).map(|m| m.len()).unwrap_or(0);
+    Ok(st)
+}
+
+fn compress_7z(archive: &Path, inputs: &[PathBuf]) -> io::Result<Stats> {
+    let mut files = Vec::new();
+    for inp in inputs {
+        let base = inp.parent().unwrap_or_else(|| Path::new(""));
+        collect_files(inp, base, &mut files)?;
+    }
+    let mut sz = sevenz_rust::SevenZWriter::create(archive).map_err(io::Error::other)?;
+    let mut st = Stats::default();
+    for (disk, name) in files {
+        let f = File::open(&disk)?;
+        st.orig_bytes += f.metadata()?.len();
+        let entry = sevenz_rust::SevenZArchiveEntry::from_path(&disk, name);
+        sz.push_archive_entry(entry, Some(f)).map_err(io::Error::other)?;
+        st.files += 1;
+    }
+    sz.finish().map_err(io::Error::other)?;
+    st.packed_bytes = fs::metadata(archive).map(|m| m.len()).unwrap_or(0);
+    Ok(st)
+}

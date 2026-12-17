@@ -1,0 +1,7 @@
+/target/
+.DS_Store
+*.nrar
+*.zip
+*.7z
+*.tar
+*.tar.gz

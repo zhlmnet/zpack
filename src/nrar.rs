@@ -1,0 +1,387 @@
+use std::fs::{self, File};
+use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::{Component, Path, PathBuf};
+
+use crate::archive::{EntryInfo, Stats};
+
+pub const MAGIC: &[u8; 5] = b"NRAR\x01";
+const CHUNK_SIZE: usize = 65536;
+const HASH_BITS: usize = 12;
+const HASH_SIZE: usize = 1 << HASH_BITS;
+
+const CRC_TABLE: [u32; 256] = {
+    let mut t = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut j = 0;
+        while j < 8 {
+            c = if c & 1 != 0 { 0xEDB88320 ^ (c >> 1) } else { c >> 1 };
+            j += 1;
+        }
+        t[i] = c;
+        i += 1;
+    }
+    t
+};
+
+#[inline]
+pub fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
+    crc = !crc;
+    for &b in data {
+        crc = CRC_TABLE[((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
+    }
+    !crc
+}
+
+#[inline]
+fn hash4(data: &[u8], i: usize) -> usize {
+    let v = u32::from_le_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]);
+    (v.wrapping_mul(2654435761) >> (32 - HASH_BITS)) as usize
+}
+
+fn write_ext_len(out: &mut [u8], oi: &mut usize, mut len: usize, cap: usize) -> bool {
+    while len >= 255 {
+        if *oi >= cap { return false; }
+        out[*oi] = 255;
+        *oi += 1;
+        len -= 255;
+    }
+    if *oi >= cap { return false; }
+    out[*oi] = len as u8;
+    *oi += 1;
+    true
+}
+
+fn lz_compress(src: &[u8], out: &mut [u8], ht: &mut [u16; HASH_SIZE]) -> Option<usize> {
+    let n = src.len();
+    if n < 13 { return None; }
+    let (limit, cap) = (n - 5, n - 1);
+    ht.fill(0);
+    let (mut ip, mut anchor, mut oi) = (0usize, 0usize, 0usize);
+
+    while ip < limit {
+        let h = hash4(src, ip);
+        let ref_i = ht[h] as usize;
+        ht[h] = ip as u16;
+
+        if ref_i < ip && ip - ref_i <= 65535 && src[ref_i..ref_i + 4] == src[ip..ip + 4] {
+            let mut mlen = 4;
+            while ip + mlen < limit && src[ref_i + mlen] == src[ip + mlen] {
+                mlen += 1;
+            }
+            let lit_len = ip - anchor;
+            if oi >= cap { return None; }
+            let token_pos = oi;
+            oi += 1;
+            out[token_pos] = ((lit_len.min(15) as u8) << 4) | ((mlen - 4).min(15) as u8);
+
+            if lit_len >= 15 && !write_ext_len(out, &mut oi, lit_len - 15, cap) { return None; }
+            if oi + lit_len + 2 >= cap { return None; }
+            out[oi..oi + lit_len].copy_from_slice(&src[anchor..ip]);
+            oi += lit_len;
+            out[oi..oi + 2].copy_from_slice(&((ip - ref_i) as u16).to_le_bytes());
+            oi += 2;
+            if mlen - 4 >= 15 && !write_ext_len(out, &mut oi, mlen - 19, cap) { return None; }
+
+            ip += mlen;
+            anchor = ip;
+        } else {
+            ip += 1;
+        }
+    }
+
+    let lit_len = n - anchor;
+    if oi >= cap { return None; }
+    out[oi] = (lit_len.min(15) as u8) << 4;
+    oi += 1;
+    if lit_len >= 15 && !write_ext_len(out, &mut oi, lit_len - 15, cap) { return None; }
+    if oi + lit_len > cap { return None; }
+    out[oi..oi + lit_len].copy_from_slice(&src[anchor..n]);
+    oi += lit_len;
+    Some(oi)
+}
+
+fn lz_decompress(src: &[u8], dst: &mut [u8]) -> io::Result<()> {
+    let (mut si, mut di) = (0usize, 0usize);
+    let err = || io::Error::new(io::ErrorKind::InvalidData, "corrupt NRAR block");
+
+    while si < src.len() {
+        let token = src[si];
+        si += 1;
+        let mut lit_len = (token >> 4) as usize;
+        if lit_len == 15 {
+            loop {
+                if si >= src.len() { return Err(err()); }
+                let b = src[si] as usize;
+                si += 1;
+                lit_len += b;
+                if b != 255 { break; }
+            }
+        }
+        if si + lit_len > src.len() || di + lit_len > dst.len() { return Err(err()); }
+        dst[di..di + lit_len].copy_from_slice(&src[si..si + lit_len]);
+        si += lit_len;
+        di += lit_len;
+        if si == src.len() { break; }
+
+        if si + 2 > src.len() { return Err(err()); }
+        let offset = u16::from_le_bytes([src[si], src[si + 1]]) as usize;
+        si += 2;
+        if offset == 0 || offset > di { return Err(err()); }
+
+        let mut match_len = (token & 0x0F) as usize + 4;
+        if (token & 0x0F) == 15 {
+            loop {
+                if si >= src.len() { return Err(err()); }
+                let b = src[si] as usize;
+                si += 1;
+                match_len += b;
+                if b != 255 { break; }
+            }
+        }
+        if di + match_len > dst.len() { return Err(err()); }
+        let mut mpos = di - offset;
+        for _ in 0..match_len {
+            dst[di] = dst[mpos];
+            di += 1;
+            mpos += 1;
+        }
+    }
+    if di != dst.len() { return Err(err()); }
+    Ok(())
+}
+
+struct WorkBufs {
+    raw: Box<[u8; CHUNK_SIZE]>,
+    comp: Box<[u8; CHUNK_SIZE]>,
+    ht: Box<[u16; HASH_SIZE]>,
+}
+
+impl WorkBufs {
+    fn new() -> Self {
+        Self {
+            raw: vec![0u8; CHUNK_SIZE].into_boxed_slice().try_into().unwrap(),
+            comp: vec![0u8; CHUNK_SIZE].into_boxed_slice().try_into().unwrap(),
+            ht: vec![0u16; HASH_SIZE].into_boxed_slice().try_into().unwrap(),
+        }
+    }
+}
+
+pub fn sanitize_rel_path(p: &Path) -> String {
+    p.components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn read_u8<R: Read>(r: &mut R) -> io::Result<u8> {
+    let mut b = [0u8; 1];
+    r.read_exact(&mut b)?;
+    Ok(b[0])
+}
+fn read_u16<R: Read>(r: &mut R) -> io::Result<u16> {
+    let mut b = [0u8; 2];
+    r.read_exact(&mut b)?;
+    Ok(u16::from_le_bytes(b))
+}
+fn read_u32<R: Read>(r: &mut R) -> io::Result<u32> {
+    let mut b = [0u8; 4];
+    r.read_exact(&mut b)?;
+    Ok(u32::from_le_bytes(b))
+}
+
+fn verify_magic<R: Read>(r: &mut R) -> io::Result<()> {
+    let mut m = [0u8; 5];
+    r.read_exact(&mut m)?;
+    if &m != MAGIC {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid NRAR magic"));
+    }
+    Ok(())
+}
+
+fn pack_one<W: Write>(
+    w: &mut W,
+    disk_path: &Path,
+    arch_name: &str,
+    compress: bool,
+    bufs: &mut WorkBufs,
+) -> io::Result<(u64, u64)> {
+    let nb = arch_name.as_bytes();
+    if nb.is_empty() || nb.len() > u16::MAX as usize {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid path length"));
+    }
+    let mut f = File::open(disk_path)?;
+    w.write_all(&[1u8])?;
+    w.write_all(&(nb.len() as u16).to_le_bytes())?;
+    w.write_all(nb)?;
+
+    let (mut orig, mut packed, mut crc) = (0u64, 0u64, 0u32);
+    loop {
+        let mut n = 0;
+        while n < CHUNK_SIZE {
+            let r = f.read(&mut bufs.raw[n..])?;
+            if r == 0 { break; }
+            n += r;
+        }
+        if n == 0 { break; }
+        orig += n as u64;
+        crc = crc32_update(crc, &bufs.raw[..n]);
+        w.write_all(&(n as u32).to_le_bytes())?;
+        if compress {
+            if let Some(clen) = lz_compress(&bufs.raw[..n], &mut *bufs.comp, &mut *bufs.ht) {
+                w.write_all(&[1u8])?;
+                w.write_all(&(clen as u32).to_le_bytes())?;
+                w.write_all(&bufs.comp[..clen])?;
+                packed += clen as u64;
+                continue;
+            }
+        }
+        w.write_all(&[0u8])?;
+        w.write_all(&(n as u32).to_le_bytes())?;
+        w.write_all(&bufs.raw[..n])?;
+        packed += n as u64;
+    }
+    w.write_all(&0u32.to_le_bytes())?;
+    w.write_all(&crc.to_le_bytes())?;
+    Ok((orig, packed))
+}
+
+fn walk_pack<W: Write>(
+    w: &mut W,
+    root: &Path,
+    base: &Path,
+    compress: bool,
+    bufs: &mut WorkBufs,
+    st: &mut Stats,
+) -> io::Result<()> {
+    let meta = fs::symlink_metadata(root)?;
+    if meta.is_file() {
+        let rel = root.strip_prefix(base).unwrap_or(root);
+        let name = sanitize_rel_path(rel);
+        let (o, p) = pack_one(w, root, &name, compress, bufs)?;
+        st.files += 1;
+        st.orig_bytes += o;
+        st.packed_bytes += p;
+    } else if meta.is_dir() {
+        for e in fs::read_dir(root)? {
+            walk_pack(w, &e?.path(), base, compress, bufs, st)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn compress(archive: &Path, inputs: &[PathBuf], compress_flag: bool) -> io::Result<Stats> {
+    let mut w = BufWriter::with_capacity(CHUNK_SIZE, File::create(archive)?);
+    w.write_all(MAGIC)?;
+    let mut bufs = WorkBufs::new();
+    let mut st = Stats::default();
+    for inp in inputs {
+        let base = inp.parent().unwrap_or_else(|| Path::new(""));
+        walk_pack(&mut w, inp, base, compress_flag, &mut bufs, &mut st)?;
+    }
+    w.write_all(&[0u8])?;
+    w.flush()?;
+    Ok(st)
+}
+
+pub fn list(archive: &Path) -> io::Result<Vec<EntryInfo>> {
+    let mut r = BufReader::with_capacity(CHUNK_SIZE, File::open(archive)?);
+    verify_magic(&mut r)?;
+    let mut entries = Vec::new();
+    let mut name_buf = Vec::with_capacity(256);
+
+    loop {
+        let tag = read_u8(&mut r)?;
+        if tag == 0 { break; }
+        if tag != 1 { return Err(io::Error::new(io::ErrorKind::InvalidData, "bad tag")); }
+        let nlen = read_u16(&mut r)? as usize;
+        name_buf.resize(nlen, 0);
+        r.read_exact(&mut name_buf)?;
+        let name = String::from_utf8_lossy(&name_buf).into_owned();
+
+        let (mut orig, mut packed) = (0u64, 0u64);
+        loop {
+            let raw_len = read_u32(&mut r)?;
+            if raw_len == 0 { break; }
+            let _flag = read_u8(&mut r)?;
+            let comp_len = read_u32(&mut r)?;
+            r.seek(SeekFrom::Current(comp_len as i64))?;
+            orig += raw_len as u64;
+            packed += comp_len as u64;
+        }
+        let crc = read_u32(&mut r)?;
+        entries.push(EntryInfo { name, orig_size: orig, packed_size: packed, crc32: Some(crc) });
+    }
+    Ok(entries)
+}
+
+pub fn extract(archive: &Path, dest: Option<&Path>, flat: bool, test_only: bool) -> io::Result<Stats> {
+    let mut r = BufReader::with_capacity(CHUNK_SIZE, File::open(archive)?);
+    verify_magic(&mut r)?;
+    let mut bufs = WorkBufs::new();
+    let mut name_buf = Vec::with_capacity(256);
+    let base_dir = dest.unwrap_or_else(|| Path::new("."));
+    let mut st = Stats::default();
+
+    loop {
+        let tag = read_u8(&mut r)?;
+        if tag == 0 { break; }
+        if tag != 1 { return Err(io::Error::new(io::ErrorKind::InvalidData, "bad tag")); }
+        let nlen = read_u16(&mut r)? as usize;
+        name_buf.resize(nlen, 0);
+        r.read_exact(&mut name_buf)?;
+        let safe_rel = sanitize_rel_path(Path::new(String::from_utf8_lossy(&name_buf).as_ref()));
+
+        let mut out_file = if test_only {
+            None
+        } else {
+            let out_path = if flat {
+                base_dir.join(Path::new(&safe_rel).file_name().unwrap_or_else(|| "file".as_ref()))
+            } else {
+                base_dir.join(&safe_rel)
+            };
+            if let Some(p) = out_path.parent() { fs::create_dir_all(p)?; }
+            Some(BufWriter::with_capacity(CHUNK_SIZE, File::create(out_path)?))
+        };
+
+        let mut crc = 0u32;
+        loop {
+            let raw_len = read_u32(&mut r)? as usize;
+            if raw_len == 0 { break; }
+            if raw_len > CHUNK_SIZE {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "chunk too large"));
+            }
+            let flag = read_u8(&mut r)?;
+            let comp_len = read_u32(&mut r)? as usize;
+            if comp_len > CHUNK_SIZE {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "comp chunk too large"));
+            }
+            let data = if flag == 0 {
+                r.read_exact(&mut bufs.raw[..raw_len])?;
+                &bufs.raw[..raw_len]
+            } else {
+                r.read_exact(&mut bufs.comp[..comp_len])?;
+                lz_decompress(&bufs.comp[..comp_len], &mut bufs.raw[..raw_len])?;
+                &bufs.raw[..raw_len]
+            };
+            crc = crc32_update(crc, data);
+            st.orig_bytes += raw_len as u64;
+            st.packed_bytes += comp_len as u64;
+            if let Some(ref mut w) = out_file { w.write_all(data)?; }
+        }
+        let expected = read_u32(&mut r)?;
+        if crc != expected {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("CRC mismatch: {safe_rel}"),
+            ));
+        }
+        if let Some(mut w) = out_file { w.flush()?; }
+        st.files += 1;
+    }
+    Ok(st)
+}
