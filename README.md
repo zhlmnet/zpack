@@ -71,7 +71,7 @@ Requires Rust (Edition 2024, Rust 1.85+). No C/C++ toolchain is needed.
 
 **Windows (GUI + Standalone Installer):**
 ```powershell
-git clone <your-repo-url>
+git clone https://github.com/zhlmnet/zpack
 cd zpack
 .\build_installer.ps1
 # Output: dist\ZPack-Setup-0.2.0.exe
@@ -79,7 +79,7 @@ cd zpack
 
 **macOS / Linux (CLI):**
 ```bash
-git clone <your-repo-url>
+git clone https://github.com/zhlmnet/zpack
 cd zpack
 cargo build --release --bin zpack
 # Output: target/release/zpack

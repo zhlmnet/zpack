@@ -71,7 +71,7 @@ ZPack 在每次压缩或解压启动时实时检测系统当前可用物理内�
 
 **Windows（编译主程序 + 单文件安装包）：**
 ```powershell
-git clone <your-repo-url>
+git clone https://github.com/zhlmnet/zpack
 cd zpack
 .\build_installer.ps1
 # 生成路径：dist\ZPack-Setup-0.2.0.exe
@@ -79,7 +79,7 @@ cd zpack
 
 **macOS / Linux（命令行版本）：**
 ```bash
-git clone <your-repo-url>
+git clone https://github.com/zhlmnet/zpack
 cd zpack
 cargo build --release --bin zpack
 # 生成路径：target/release/zpack
