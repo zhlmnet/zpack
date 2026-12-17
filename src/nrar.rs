@@ -209,6 +209,9 @@ fn pack_one<W: Write>(
     arch_name: &str,
     compress: bool,
     bufs: &mut WorkBufs,
+    done: &mut u64,
+    total: u64,
+    cb: &mut dyn FnMut(u64, u64, &str),
 ) -> io::Result<(u64, u64)> {
     let nb = arch_name.as_bytes();
     if nb.is_empty() || nb.len() > u16::MAX as usize {
@@ -229,6 +232,7 @@ fn pack_one<W: Write>(
         }
         if n == 0 { break; }
         orig += n as u64;
+        *done += n as u64;
         crc = crc32_update(crc, &bufs.raw[..n]);
         w.write_all(&(n as u32).to_le_bytes())?;
         if compress {
@@ -237,6 +241,7 @@ fn pack_one<W: Write>(
                 w.write_all(&(clen as u32).to_le_bytes())?;
                 w.write_all(&bufs.comp[..clen])?;
                 packed += clen as u64;
+                cb(*done, total, arch_name);
                 continue;
             }
         }
@@ -244,10 +249,23 @@ fn pack_one<W: Write>(
         w.write_all(&(n as u32).to_le_bytes())?;
         w.write_all(&bufs.raw[..n])?;
         packed += n as u64;
+        cb(*done, total, arch_name);
     }
     w.write_all(&0u32.to_le_bytes())?;
     w.write_all(&crc.to_le_bytes())?;
     Ok((orig, packed))
+}
+
+fn calc_total(root: &Path, acc: &mut u64) -> io::Result<()> {
+    let meta = fs::symlink_metadata(root)?;
+    if meta.is_file() {
+        *acc += meta.len();
+    } else if meta.is_dir() {
+        for e in fs::read_dir(root)? {
+            calc_total(&e?.path(), acc)?;
+        }
+    }
+    Ok(())
 }
 
 fn walk_pack<W: Write>(
@@ -257,31 +275,42 @@ fn walk_pack<W: Write>(
     compress: bool,
     bufs: &mut WorkBufs,
     st: &mut Stats,
+    done: &mut u64,
+    total: u64,
+    cb: &mut dyn FnMut(u64, u64, &str),
 ) -> io::Result<()> {
     let meta = fs::symlink_metadata(root)?;
     if meta.is_file() {
         let rel = root.strip_prefix(base).unwrap_or(root);
         let name = sanitize_rel_path(rel);
-        let (o, p) = pack_one(w, root, &name, compress, bufs)?;
+        let (o, p) = pack_one(w, root, &name, compress, bufs, done, total, cb)?;
         st.files += 1;
         st.orig_bytes += o;
         st.packed_bytes += p;
     } else if meta.is_dir() {
         for e in fs::read_dir(root)? {
-            walk_pack(w, &e?.path(), base, compress, bufs, st)?;
+            walk_pack(w, &e?.path(), base, compress, bufs, st, done, total, cb)?;
         }
     }
     Ok(())
 }
 
-pub fn compress(archive: &Path, inputs: &[PathBuf], compress_flag: bool) -> io::Result<Stats> {
+pub fn compress_with_progress(
+    archive: &Path,
+    inputs: &[PathBuf],
+    compress_flag: bool,
+    cb: &mut dyn FnMut(u64, u64, &str),
+) -> io::Result<Stats> {
+    let mut total = 0u64;
+    for inp in inputs { let _ = calc_total(inp, &mut total); }
     let mut w = BufWriter::with_capacity(CHUNK_SIZE, File::create(archive)?);
     w.write_all(MAGIC)?;
     let mut bufs = WorkBufs::new();
     let mut st = Stats::default();
+    let mut done = 0u64;
     for inp in inputs {
         let base = inp.parent().unwrap_or_else(|| Path::new(""));
-        walk_pack(&mut w, inp, base, compress_flag, &mut bufs, &mut st)?;
+        walk_pack(&mut w, inp, base, compress_flag, &mut bufs, &mut st, &mut done, total, cb)?;
     }
     w.write_all(&[0u8])?;
     w.flush()?;
@@ -319,8 +348,16 @@ pub fn list(archive: &Path) -> io::Result<Vec<EntryInfo>> {
     Ok(entries)
 }
 
-pub fn extract(archive: &Path, dest: Option<&Path>, flat: bool, test_only: bool) -> io::Result<Stats> {
-    let mut r = BufReader::with_capacity(CHUNK_SIZE, File::open(archive)?);
+pub fn extract_with_progress(
+    archive: &Path,
+    dest: Option<&Path>,
+    flat: bool,
+    test_only: bool,
+    cb: &mut dyn FnMut(u64, u64, &str),
+) -> io::Result<Stats> {
+    let f = File::open(archive)?;
+    let total = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut r = BufReader::with_capacity(CHUNK_SIZE, f);
     verify_magic(&mut r)?;
     let mut bufs = WorkBufs::new();
     let mut name_buf = Vec::with_capacity(256);
@@ -372,6 +409,7 @@ pub fn extract(archive: &Path, dest: Option<&Path>, flat: bool, test_only: bool)
             st.orig_bytes += raw_len as u64;
             st.packed_bytes += comp_len as u64;
             if let Some(ref mut w) = out_file { w.write_all(data)?; }
+            cb(st.packed_bytes.min(total), total, &safe_rel);
         }
         let expected = read_u32(&mut r)?;
         if crc != expected {
