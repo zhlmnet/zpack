@@ -237,7 +237,10 @@ where
             cbClsExtra: 0,
             cbWndExtra: 0,
             hInstance: hinst,
-            hIcon: LoadIconW(null_mut(), IDI_APPLICATION),
+            hIcon: {
+                let ic = LoadIconW(hinst, 1 as *const u16);
+                if ic.is_null() { LoadIconW(null_mut(), IDI_APPLICATION) } else { ic }
+            },
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
             hbrBackground: (COLOR_BTNFACE + 1) as _,
             lpszMenuName: null(),
@@ -347,11 +350,19 @@ pub fn handle_ctx_action(action: &str, target: &Path) {
                     .map_err(|e| format!("压缩失败：{e}"))
             })
         }
-        "--ctx-extract-here" => run_with_progress("NewRAR - 正在解压到当前文件夹", move |cb| {
-            archive::extract_with_progress(&target_buf, &parent, false, false, cb)
-                .map(|_| None)
-                .map_err(|e| format!("解压失败：{e}"))
-        }),
+        "--ctx-extract-here" => {
+            let dest = archive::smart_extract_dir(&target_buf, &parent);
+            let title = if dest != parent {
+                format!("NewRAR - 正在智能解压到 {stem}\\")
+            } else {
+                "NewRAR - 正在解压到当前文件夹".to_string()
+            };
+            run_with_progress(&title, move |cb| {
+                archive::extract_with_progress(&target_buf, &dest, false, false, cb)
+                    .map(|_| None)
+                    .map_err(|e| format!("解压失败：{e}"))
+            })
+        }
         "--ctx-extract-sub" => {
             let dest = parent.join(&stem);
             run_with_progress(&format!("NewRAR - 正在解压到 {stem}\\"), move |cb| {

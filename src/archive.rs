@@ -188,6 +188,7 @@ fn list_tar<R: Read>(r: R) -> io::Result<Vec<EntryInfo>> {
     Ok(res)
 }
 
+#[allow(dead_code)]
 pub fn archive_stem(p: &Path) -> String {
     let name = p
         .file_name()
@@ -202,6 +203,7 @@ pub fn archive_stem(p: &Path) -> String {
 
 /// Smart "Extract Here": if archive contains multiple files and has no single wrapping
 /// top-level folder, automatically extract into `<base_dir>/<archive_stem>`.
+#[allow(dead_code)]
 pub fn smart_extract_dir(archive: &Path, base_dir: &Path) -> PathBuf {
     let Ok(entries) = list(archive) else {
         return base_dir.to_path_buf();
