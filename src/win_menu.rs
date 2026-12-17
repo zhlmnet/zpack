@@ -265,7 +265,7 @@ where
         let init_lbl = to_wide(s.prog_preparing);
         let label = CreateWindowExW(
             0, st_cls.as_ptr(), init_lbl.as_ptr(),
-            WS_CHILD | WS_VISIBLE | SS_LEFTNOWORDWRAP as u32,
+            WS_CHILD | WS_VISIBLE | 0x000C | 0x8000, // SS_LEFTNOWORDWRAP | SS_PATHELLIPSIS
             16, 16, 396, 22, hwnd, null_mut(), hinst, null(),
         );
         SendMessageW(label, WM_SETFONT, font as WPARAM, 1);
