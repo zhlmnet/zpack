@@ -835,7 +835,7 @@ pub fn run(initial: Option<PathBuf>) {
         if !hdr.is_null() {
             LV_HDR_HWND.store(hdr as usize, Ordering::Relaxed);
             HDR_FONT.store(font_bold as usize, Ordering::Relaxed);
-            let orig = SetWindowLongPtrW(lv, GWLP_WNDPROC, lv_subclass_proc as usize as isize);
+            let orig = SetWindowLongPtrW(lv, GWLP_WNDPROC, lv_subclass_proc as *const () as usize as isize);
             ORIG_LV_PROC.store(orig as usize, Ordering::Relaxed);
         }
 
