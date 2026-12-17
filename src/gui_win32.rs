@@ -1,4 +1,5 @@
 #![cfg(windows)]
+#![allow(unsafe_op_in_unsafe_fn)]
 
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
@@ -18,7 +19,7 @@ use windows_sys::Win32::UI::Controls::{
     LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVCFMT_RIGHT, LVCOLUMNW, LVIF_TEXT,
     LVITEMW, LVM_DELETEALLITEMS, LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETITEMTEXTW,
     LVM_SETEXTENDEDLISTVIEWSTYLE, LVS_EX_FULLROWSELECT, LVS_EX_GRIDLINES, LVS_REPORT,
-    LVS_SHOWSELALWAYS, SB_SETTEXTW, STATUSCLASSNAMEW, WC_LISTVIEWW,
+    LVS_SHOWSELALWAYS, SBARS_SIZEGRIP, SB_SETTEXTW, STATUSCLASSNAMEW, WC_LISTVIEWW,
 };
 use windows_sys::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, GetSaveFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST,
@@ -219,7 +220,7 @@ unsafe fn spawn_open(hwnd: HWND, st: &AppState, path: PathBuf) {
     thread::spawn(move || {
         let res = archive::list(&path).map_err(|e| e.to_string());
         let _ = tx.send(WorkerMsg::Listed(path, res));
-        PostMessageW(hwnd_val as HWND, WM_WORKER_DONE, 0, 0);
+        unsafe { PostMessageW(hwnd_val as HWND, WM_WORKER_DONE, 0, 0); }
     });
 }
 
@@ -238,7 +239,7 @@ unsafe fn spawn_pack(hwnd: HWND, st: &AppState, inputs: Vec<PathBuf>) {
             Err(e) => (format!("压缩失败：{e}"), None),
         };
         let _ = tx.send(WorkerMsg::ActionDone(msg.0, msg.1));
-        PostMessageW(hwnd_val as HWND, WM_WORKER_DONE, 0, 0);
+        unsafe { PostMessageW(hwnd_val as HWND, WM_WORKER_DONE, 0, 0); }
     });
 }
 
@@ -252,7 +253,7 @@ unsafe fn spawn_extract(hwnd: HWND, st: &AppState, arch: PathBuf, dest: PathBuf)
             Err(e) => format!("解压失败：{e}"),
         };
         let _ = tx.send(WorkerMsg::ActionDone(res, None));
-        PostMessageW(hwnd_val as HWND, WM_WORKER_DONE, 0, 0);
+        unsafe { PostMessageW(hwnd_val as HWND, WM_WORKER_DONE, 0, 0); }
     });
 }
 
@@ -343,7 +344,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                             Err(e) => format!("校验失败：{e}"),
                         };
                         let _ = tx.send(WorkerMsg::ActionDone(res, None));
-                        PostMessageW(hwnd_val as HWND, WM_WORKER_DONE, 0, 0);
+                        unsafe { PostMessageW(hwnd_val as HWND, WM_WORKER_DONE, 0, 0); }
                     });
                 }
                 ID_BTN_MENU => match win_menu::install_context_menu() {
