@@ -4,7 +4,7 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::archive::{EntryInfo, Stats};
 
-pub const MAGIC: &[u8; 5] = b"NRAR\x01";
+pub const MAGIC: &[u8; 5] = b"ZPK\x01\x01";
 const CHUNK_SIZE: usize = 65536;
 const HASH_BITS: usize = 12;
 const HASH_SIZE: usize = 1 << HASH_BITS;
@@ -104,7 +104,7 @@ fn lz_compress(src: &[u8], out: &mut [u8], ht: &mut [u16; HASH_SIZE]) -> Option<
 
 fn lz_decompress(src: &[u8], dst: &mut [u8]) -> io::Result<()> {
     let (mut si, mut di) = (0usize, 0usize);
-    let err = || io::Error::new(io::ErrorKind::InvalidData, "corrupt NRAR block");
+    let err = || io::Error::new(io::ErrorKind::InvalidData, "corrupt ZPK block");
 
     while si < src.len() {
         let token = src[si];
@@ -198,7 +198,7 @@ fn verify_magic<R: Read>(r: &mut R) -> io::Result<()> {
     let mut m = [0u8; 5];
     r.read_exact(&mut m)?;
     if &m != MAGIC {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid NRAR magic"));
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid ZPK magic"));
     }
     Ok(())
 }

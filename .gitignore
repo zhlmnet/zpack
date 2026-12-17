@@ -1,7 +1,7 @@
 /target/
 /dist/
 .DS_Store
-*.nrar
+*.zpk
 *.zip
 *.7z
 *.tar

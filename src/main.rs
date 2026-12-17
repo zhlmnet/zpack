@@ -1,7 +1,8 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod archive;
-mod nrar;
+mod i18n;
+mod zpk;
 #[cfg(windows)]
 mod gui_win32;
 #[cfg(windows)]
@@ -13,14 +14,14 @@ use std::process;
 
 fn usage() -> ! {
     eprintln!(
-        "newrar - ultra-light multi-format archiver (ZIP / 7Z / TAR.GZ / TAR / NRAR)\n\
+        "zpack - ultra-light multi-format archiver (ZIP / 7Z / TAR.GZ / TAR / ZPK)\n\
          Usage:\n  \
-           newrar a [-m0|-m1] <archive> <files/dirs...>\n  \
-           newrar x <archive> [dest_dir]\n  \
-           newrar e <archive> [dest_dir]\n  \
-           newrar l <archive>\n  \
-           newrar t <archive>\n  \
-           newrar --install-menu | --uninstall-menu   (Windows Explorer context menu)"
+           zpack a [-m0|-m1] <archive> <files/dirs...>\n  \
+           zpack x <archive> [dest_dir]\n  \
+           zpack e <archive> [dest_dir]\n  \
+           zpack l <archive>\n  \
+           zpack t <archive>\n  \
+           zpack --install-menu | --uninstall-menu | --uninstall"
     );
     process::exit(1);
 }

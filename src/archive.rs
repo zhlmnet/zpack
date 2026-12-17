@@ -8,7 +8,7 @@ use flate2::Compression;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
-use crate::nrar::{self, sanitize_rel_path};
+use crate::zpk::{self, sanitize_rel_path};
 
 const IO_BUF: usize = 65536;
 
@@ -18,7 +18,7 @@ pub enum Format {
     SevenZ,
     TarGz,
     Tar,
-    Nrar,
+    Zpk,
 }
 
 impl Format {
@@ -32,8 +32,8 @@ impl Format {
             Some(Self::SevenZ)
         } else if name.ends_with(".tar") {
             Some(Self::Tar)
-        } else if name.ends_with(".nrar") {
-            Some(Self::Nrar)
+        } else if name.ends_with(".zpk") {
+            Some(Self::Zpk)
         } else {
             None
         }
@@ -43,7 +43,7 @@ impl Format {
         if let Ok(mut f) = File::open(p) {
             let mut hdr = [0u8; 6];
             if let Ok(n) = f.read(&mut hdr) {
-                if n >= 5 && &hdr[..5] == nrar::MAGIC { return Ok(Self::Nrar); }
+                if n >= 5 && &hdr[..5] == zpk::MAGIC { return Ok(Self::Zpk); }
                 if n >= 4 && &hdr[..4] == b"PK\x03\x04" { return Ok(Self::Zip); }
                 if n >= 6 && &hdr[..6] == b"7z\xBC\xAF\x27\x1C" { return Ok(Self::SevenZ); }
                 if n >= 2 && hdr[0] == 0x1F && hdr[1] == 0x8B { return Ok(Self::TarGz); }
@@ -136,7 +136,7 @@ fn collect_files(root: &Path, base: &Path, out: &mut Vec<(PathBuf, String, u64)>
 
 pub fn list(archive: &Path) -> io::Result<Vec<EntryInfo>> {
     match Format::detect(archive)? {
-        Format::Nrar => nrar::list(archive),
+        Format::Zpk => zpk::list(archive),
         Format::Zip => {
             let mut z = ZipArchive::new(BufReader::with_capacity(IO_BUF, File::open(archive)?))
                 .map_err(io::Error::other)?;
@@ -240,7 +240,7 @@ pub fn extract_with_progress(
     cb: &mut dyn FnMut(u64, u64, &str),
 ) -> io::Result<Stats> {
     match Format::detect(archive)? {
-        Format::Nrar => nrar::extract_with_progress(archive, Some(dest), flat, test_only, cb),
+        Format::Zpk => zpk::extract_with_progress(archive, Some(dest), flat, test_only, cb),
         Format::Zip => extract_zip(archive, dest, flat, test_only, cb),
         Format::Tar => {
             let f = File::open(archive)?;
@@ -378,7 +378,7 @@ pub fn compress_with_progress(
 ) -> io::Result<Stats> {
     let fmt = Format::from_path(archive).unwrap_or(Format::Zip);
     match fmt {
-        Format::Nrar => nrar::compress_with_progress(archive, inputs, !store_only, cb),
+        Format::Zpk => zpk::compress_with_progress(archive, inputs, !store_only, cb),
         Format::Zip => compress_zip(archive, inputs, store_only, cb),
         Format::Tar => compress_tar(BufWriter::with_capacity(IO_BUF, File::create(archive)?), inputs, archive, cb),
         Format::TarGz => {

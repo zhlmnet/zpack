@@ -308,18 +308,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "newrar"
-version = "0.2.0"
-dependencies = [
- "flate2",
- "sevenz-rust",
- "tar",
- "windows-sys 0.59.0",
- "winresource",
- "zip",
-]
-
-[[package]]
 name = "nt-time"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -763,4 +751,16 @@ dependencies = [
  "crc32fast",
  "log",
  "simd-adler32",
+]
+
+[[package]]
+name = "zpack"
+version = "0.2.0"
+dependencies = [
+ "flate2",
+ "sevenz-rust",
+ "tar",
+ "windows-sys 0.59.0",
+ "winresource",
+ "zip",
 ]

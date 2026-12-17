@@ -26,8 +26,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::archive;
 use crate::gui_win32::{msg_box, pick_folder, pick_save_archive, to_wide};
+use crate::i18n::tr;
 
-const ARCHIVE_EXTS: &[&str] = &[".zip", ".7z", ".tar", ".gz", ".tgz", ".nrar"];
+const ARCHIVE_EXTS: &[&str] = &[".zip", ".7z", ".tar", ".gz", ".tgz", ".zpk"];
 const WM_PROG_UPDATE: u32 = WM_APP + 2;
 
 unsafe fn set_reg_sz(subkey: &str, name: Option<&str>, val: &str) -> io::Result<()> {
@@ -65,8 +66,8 @@ unsafe fn set_reg_sz(subkey: &str, name: Option<&str>, val: &str) -> io::Result<
 }
 
 unsafe fn register_cascade(root: &str, exe: &str, items: &[(&str, &str, &str)]) -> io::Result<()> {
-    let base = format!("Software\\Classes\\{root}\\shell\\NewRAR");
-    set_reg_sz(&base, Some("MUIVerb"), "NewRAR")?;
+    let base = format!("Software\\Classes\\{root}\\shell\\ZPack");
+    set_reg_sz(&base, Some("MUIVerb"), "ZPack")?;
     set_reg_sz(&base, Some("SubCommands"), "")?;
     set_reg_sz(&base, Some("Icon"), &format!("{exe},0"))?;
     for (id, label, args) in items {
@@ -79,19 +80,20 @@ unsafe fn register_cascade(root: &str, exe: &str, items: &[(&str, &str, &str)]) 
 }
 
 pub fn install_context_menu() -> io::Result<()> {
+    let s = tr();
     let exe = env::current_exe()?.to_string_lossy().into_owned();
     let pack_items = [
-        ("01_zip", "快速添加到 .zip (&Z)", "--ctx-pack-zip \"%1\""),
-        ("02_7z", "快速添加到 .7z (&7)", "--ctx-pack-7z \"%1\""),
-        ("03_nrar", "快速添加到 .nrar (&N)", "--ctx-pack-nrar \"%1\""),
-        ("04_ask", "添加到压缩文件... (&A)", "--ctx-pack-ask \"%1\""),
+        ("01_zip", s.ctx_pack_zip, "--ctx-pack-zip \"%1\""),
+        ("02_7z", s.ctx_pack_7z, "--ctx-pack-7z \"%1\""),
+        ("03_zpk", s.ctx_pack_zpk, "--ctx-pack-zpk \"%1\""),
+        ("04_ask", s.ctx_pack_ask, "--ctx-pack-ask \"%1\""),
     ];
     let extract_items = [
-        ("01_here", "解压到当前文件夹 (&H)", "--ctx-extract-here \"%1\""),
-        ("02_sub", "解压到同名文件夹 (&F)", "--ctx-extract-sub \"%1\""),
-        ("03_ask", "解压文件... (&E)", "--ctx-extract-ask \"%1\""),
-        ("04_open", "用 NewRAR 打开 (&O)", "\"%1\""),
-        ("05_test", "测试压缩文件 (&T)", "--ctx-test \"%1\""),
+        ("01_here", s.ctx_extract_here, "--ctx-extract-here \"%1\""),
+        ("02_sub", s.ctx_extract_sub, "--ctx-extract-sub \"%1\""),
+        ("03_ask", s.ctx_extract_ask, "--ctx-extract-ask \"%1\""),
+        ("04_open", s.ctx_open, "\"%1\""),
+        ("05_test", s.ctx_test, "--ctx-test \"%1\""),
     ];
     unsafe {
         for target in ["*", "Directory"] {
@@ -108,11 +110,11 @@ pub fn install_context_menu() -> io::Result<()> {
 pub fn uninstall_context_menu() -> io::Result<()> {
     unsafe {
         for target in ["*", "Directory"] {
-            let key = to_wide(&format!("Software\\Classes\\{target}\\shell\\NewRAR"));
+            let key = to_wide(&format!("Software\\Classes\\{target}\\shell\\ZPack"));
             let _ = RegDeleteTreeW(HKEY_CURRENT_USER, key.as_ptr());
         }
         for ext in ARCHIVE_EXTS {
-            let key = to_wide(&format!("Software\\Classes\\SystemFileAssociations\\{ext}\\shell\\NewRAR"));
+            let key = to_wide(&format!("Software\\Classes\\SystemFileAssociations\\{ext}\\shell\\ZPack"));
             let _ = RegDeleteTreeW(HKEY_CURRENT_USER, key.as_ptr());
         }
     }
@@ -121,16 +123,17 @@ pub fn uninstall_context_menu() -> io::Result<()> {
 
 pub fn uninstall_app() {
     use std::os::windows::process::CommandExt;
+    let s = tr();
     let _ = uninstall_context_menu();
     unsafe {
-        let uninst = to_wide("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\NewRAR");
+        let uninst = to_wide("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\ZPack");
         let _ = RegDeleteTreeW(HKEY_CURRENT_USER, uninst.as_ptr());
     }
     if let Ok(appdata) = env::var("APPDATA") {
-        let _ = std::fs::remove_file(PathBuf::from(appdata).join("Microsoft\\Windows\\Start Menu\\Programs\\NewRAR.lnk"));
+        let _ = std::fs::remove_file(PathBuf::from(appdata).join("Microsoft\\Windows\\Start Menu\\Programs\\ZPack.lnk"));
     }
     if let Ok(profile) = env::var("USERPROFILE") {
-        let _ = std::fs::remove_file(PathBuf::from(profile).join("Desktop\\NewRAR.lnk"));
+        let _ = std::fs::remove_file(PathBuf::from(profile).join("Desktop\\ZPack.lnk"));
     }
     if let Ok(exe) = env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -142,16 +145,7 @@ pub fn uninstall_app() {
         }
     }
     unsafe {
-        msg_box(null_mut(), "NewRAR 卸载", "已成功卸载 NewRAR 并清理右键菜单与快捷方式。", false);
-    }
-}
-
-fn stem_for_archive(p: &Path) -> String {
-    let name = p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "archive".into());
-    if name.to_ascii_lowercase().ends_with(".tar.gz") {
-        name[..name.len() - 7].to_string()
-    } else {
-        p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or(name)
+        msg_box(null_mut(), s.uninst_title, s.uninst_done, false);
     }
 }
 
@@ -175,6 +169,7 @@ fn fmt_mb(b: u64) -> String {
 
 unsafe extern "system" fn prog_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ProgState;
+    let s = tr();
     match msg {
         WM_PROG_UPDATE if !ptr.is_null() => {
             let st = &mut *ptr;
@@ -196,7 +191,7 @@ unsafe extern "system" fn prog_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                                 SetWindowLongPtrW(st.bar, GWL_STYLE, (style | PBS_MARQUEE) as isize);
                                 SendMessageW(st.bar, PBM_SETMARQUEE, 1, 30);
                             }
-                            format!("已处理 {}  {}", fmt_mb(done), name)
+                            format!("{} {}  {}", s.prog_processed, fmt_mb(done), name)
                         };
                         let w = to_wide(&text);
                         SetWindowTextW(st.label, w.as_ptr());
@@ -222,6 +217,7 @@ fn run_with_progress<F>(title: &str, work: F) -> Result<Option<String>, String>
 where
     F: FnOnce(&mut dyn FnMut(u64, u64, &str)) -> Result<Option<String>, String> + Send + 'static,
 {
+    let s = tr();
     unsafe {
         let icc = INITCOMMONCONTROLSEX {
             dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
@@ -230,7 +226,7 @@ where
         InitCommonControlsEx(&icc);
 
         let hinst = GetModuleHandleW(null());
-        let cls = to_wide("NewRARProgWnd");
+        let cls = to_wide("ZPackProgWnd");
         let wc = WNDCLASSW {
             style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(prog_wnd_proc),
@@ -266,7 +262,7 @@ where
             0, 0, 0, (DEFAULT_PITCH | FF_DONTCARE) as u32, font_name.as_ptr(),
         );
         let st_cls = to_wide("STATIC");
-        let init_lbl = to_wide("正在准备...");
+        let init_lbl = to_wide(s.prog_preparing);
         let label = CreateWindowExW(
             0, st_cls.as_ptr(), init_lbl.as_ptr(),
             WS_CHILD | WS_VISIBLE | SS_LEFTNOWORDWRAP as u32,
@@ -312,85 +308,86 @@ where
 }
 
 pub fn handle_ctx_action(action: &str, target: &Path) {
+    let s = tr();
     let parent = target.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
-    let stem = stem_for_archive(target);
+    let stem = archive::archive_stem(target);
     let target_buf = target.to_path_buf();
 
     let res = match action {
         "--ctx-pack-zip" => {
             let out = parent.join(format!("{stem}.zip"));
-            run_with_progress(&format!("NewRAR - 正在压缩到 {stem}.zip"), move |cb| {
+            run_with_progress(&format!("{} {stem}.zip", s.prog_packing_to), move |cb| {
                 archive::compress_with_progress(&out, &[target_buf], false, cb)
                     .map(|_| None)
-                    .map_err(|e| format!("压缩失败：{e}"))
+                    .map_err(|e| format!("{}: {e}", s.msg_pack_err))
             })
         }
         "--ctx-pack-7z" => {
             let out = parent.join(format!("{stem}.7z"));
-            run_with_progress(&format!("NewRAR - 正在压缩到 {stem}.7z"), move |cb| {
+            run_with_progress(&format!("{} {stem}.7z", s.prog_packing_to), move |cb| {
                 archive::compress_with_progress(&out, &[target_buf], false, cb)
                     .map(|_| None)
-                    .map_err(|e| format!("压缩失败：{e}"))
+                    .map_err(|e| format!("{}: {e}", s.msg_pack_err))
             })
         }
-        "--ctx-pack-nrar" => {
-            let out = parent.join(format!("{stem}.nrar"));
-            run_with_progress(&format!("NewRAR - 正在压缩到 {stem}.nrar"), move |cb| {
+        "--ctx-pack-zpk" => {
+            let out = parent.join(format!("{stem}.zpk"));
+            run_with_progress(&format!("{} {stem}.zpk", s.prog_packing_to), move |cb| {
                 archive::compress_with_progress(&out, &[target_buf], false, cb)
                     .map(|_| None)
-                    .map_err(|e| format!("压缩失败：{e}"))
+                    .map_err(|e| format!("{}: {e}", s.msg_pack_err))
             })
         }
         "--ctx-pack-ask" => {
             let Some(out) = (unsafe { pick_save_archive(null_mut(), "zip") }) else { return; };
-            let title = format!("NewRAR - 正在压缩到 {}", out.file_name().unwrap_or_default().to_string_lossy());
+            let title = format!("{} {}", s.prog_packing_to, out.file_name().unwrap_or_default().to_string_lossy());
             run_with_progress(&title, move |cb| {
                 archive::compress_with_progress(&out, &[target_buf], false, cb)
                     .map(|_| None)
-                    .map_err(|e| format!("压缩失败：{e}"))
+                    .map_err(|e| format!("{}: {e}", s.msg_pack_err))
             })
         }
         "--ctx-extract-here" => {
             let dest = archive::smart_extract_dir(&target_buf, &parent);
             let title = if dest != parent {
-                format!("NewRAR - 正在智能解压到 {stem}\\")
+                format!("{} {stem}\\", s.prog_extract_smart)
             } else {
-                "NewRAR - 正在解压到当前文件夹".to_string()
+                s.prog_extract_here.to_string()
             };
             run_with_progress(&title, move |cb| {
                 archive::extract_with_progress(&target_buf, &dest, false, false, cb)
                     .map(|_| None)
-                    .map_err(|e| format!("解压失败：{e}"))
+                    .map_err(|e| format!("{}: {e}", s.msg_extract_err))
             })
         }
         "--ctx-extract-sub" => {
             let dest = parent.join(&stem);
-            run_with_progress(&format!("NewRAR - 正在解压到 {stem}\\"), move |cb| {
+            run_with_progress(&format!("{} {stem}\\", s.prog_extract_to), move |cb| {
                 archive::extract_with_progress(&target_buf, &dest, false, false, cb)
                     .map(|_| None)
-                    .map_err(|e| format!("解压失败：{e}"))
+                    .map_err(|e| format!("{}: {e}", s.msg_extract_err))
             })
         }
         "--ctx-extract-ask" => {
-            let Some(dest) = (unsafe { pick_folder(null_mut(), "选择解压目标文件夹") }) else { return; };
-            run_with_progress("NewRAR - 正在解压...", move |cb| {
+            let Some(dest) = (unsafe { pick_folder(null_mut(), s.dlg_pick_extract_dir) }) else { return; };
+            run_with_progress(s.prog_extracting, move |cb| {
                 archive::extract_with_progress(&target_buf, &dest, false, false, cb)
                     .map(|_| None)
-                    .map_err(|e| format!("解压失败：{e}"))
+                    .map_err(|e| format!("{}: {e}", s.msg_extract_err))
             })
         }
-        "--ctx-test" => run_with_progress("NewRAR - 正在测试压缩包...", move |cb| {
+        "--ctx-test" => run_with_progress(s.prog_testing, move |cb| {
             archive::extract_with_progress(&target_buf, Path::new("."), false, true, cb)
-                .map(|s| Some(format!("校验通过：共 {} 个文件完整无损（{} 字节）", s.files, s.orig_bytes)))
-                .map_err(|e| format!("校验失败：{e}"))
+                .map(|st| Some(format!("{} ({} {}, {} B)", s.msg_test_ok, st.files, s.files_unit, st.orig_bytes)))
+                .map_err(|e| format!("{}: {e}", s.msg_test_err))
         }),
         _ => Ok(None),
     };
 
     unsafe {
         match res {
-            Ok(Some(info)) => msg_box(null_mut(), "NewRAR", &info, false),
-            Err(err) => msg_box(null_mut(), "NewRAR 错误", &err, true),
+            Ok(Some(info)) => msg_box(null_mut(), "ZPack", &info, false),
+            Err(err) => msg_box(null_mut(), s.msg_err_title, &err, true),
             Ok(None) => {}
         }
     }

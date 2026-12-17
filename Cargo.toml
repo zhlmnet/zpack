@@ -1,5 +1,5 @@
 [package]
-name = "newrar"
+name = "zpack"
 version = "0.2.0"
 edition = "2024"
 
@@ -7,11 +7,11 @@ edition = "2024"
 installer = []
 
 [[bin]]
-name = "newrar"
+name = "zpack"
 path = "src/main.rs"
 
 [[bin]]
-name = "newrar-setup"
+name = "zpack-setup"
 path = "src/bin/setup.rs"
 required-features = ["installer"]
 
@@ -24,6 +24,7 @@ sevenz-rust = { version = "0.6", default-features = false, features = ["compress
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_System_Com",

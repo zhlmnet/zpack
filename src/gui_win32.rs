@@ -32,6 +32,7 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::archive::{self, EntryInfo};
+use crate::i18n::tr;
 use crate::win_menu;
 
 const ID_BTN_OPEN: usize = 101;
@@ -116,8 +117,7 @@ unsafe fn populate_list(lv: HWND, entries: &[EntryInfo]) {
 }
 
 unsafe fn pick_open_archive(owner: HWND) -> Option<PathBuf> {
-    let filter: Vec<u16> = "归档文件 (*.zip;*.7z;*.tar.gz;*.tgz;*.tar;*.nrar)\0*.zip;*.7z;*.tar.gz;*.tgz;*.tar;*.nrar\0所有文件 (*.*)\0*.*\0\0"
-        .encode_utf16().collect();
+    let filter: Vec<u16> = tr().filter_archives.encode_utf16().collect();
     let mut buf = vec![0u16; 4096];
     let mut ofn: OPENFILENAMEW = std::mem::zeroed();
     ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
@@ -135,7 +135,7 @@ unsafe fn pick_open_archive(owner: HWND) -> Option<PathBuf> {
 }
 
 unsafe fn pick_input_files(owner: HWND) -> Vec<PathBuf> {
-    let filter: Vec<u16> = "所有文件 (*.*)\0*.*\0\0".encode_utf16().collect();
+    let filter: Vec<u16> = tr().filter_all.encode_utf16().collect();
     let mut buf = vec![0u16; 32768];
     let mut ofn: OPENFILENAMEW = std::mem::zeroed();
     ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
@@ -165,8 +165,7 @@ unsafe fn pick_input_files(owner: HWND) -> Vec<PathBuf> {
 }
 
 pub(crate) unsafe fn pick_save_archive(owner: HWND, ext: &str) -> Option<PathBuf> {
-    let filter: Vec<u16> = "ZIP (*.zip)\0*.zip\07-Zip (*.7z)\0*.7z\0TAR.GZ (*.tar.gz)\0*.tar.gz\0TAR (*.tar)\0*.tar\0NewRAR (*.nrar)\0*.nrar\0\0"
-        .encode_utf16().collect();
+    let filter: Vec<u16> = tr().filter_save.encode_utf16().collect();
     let mut buf = vec![0u16; 4096];
     let default_name = to_wide(&format!("archive.{ext}"));
     buf[..default_name.len()].copy_from_slice(&default_name);
@@ -209,12 +208,13 @@ unsafe fn selected_ext(combo: HWND) -> &'static str {
         1 => "7z",
         2 => "tar.gz",
         3 => "tar",
-        _ => "nrar",
+        _ => "zpk",
     }
 }
 
 unsafe fn spawn_open(hwnd: HWND, st: &AppState, path: PathBuf) {
-    set_status(st.status, &format!("正在读取 {} ...", path.display()));
+    let s = tr();
+    set_status(st.status, &format!("{} {} ...", s.status_loading, path.display()));
     let tx = st.tx.clone();
     let hwnd_val = hwnd as isize;
     thread::spawn(move || {
@@ -225,18 +225,19 @@ unsafe fn spawn_open(hwnd: HWND, st: &AppState, path: PathBuf) {
 }
 
 unsafe fn spawn_pack(hwnd: HWND, st: &AppState, inputs: Vec<PathBuf>) {
+    let s = tr();
     let ext = selected_ext(st.combo);
     let Some(out_arch) = pick_save_archive(hwnd, ext) else { return; };
-    set_status(st.status, &format!("正在压缩到 {} ...", out_arch.display()));
+    set_status(st.status, &format!("{} {} ...", s.status_packing, out_arch.display()));
     let tx = st.tx.clone();
     let hwnd_val = hwnd as isize;
     thread::spawn(move || {
         let msg = match archive::compress(&out_arch, &inputs, false) {
-            Ok(s) => (
-                format!("压缩完成：{} 个文件，{} -> {}", s.files, fmt_size(s.orig_bytes), fmt_size(s.packed_bytes)),
+            Ok(st) => (
+                format!("{}: {} {} ({} -> {})", s.msg_pack_ok, st.files, s.files_unit, fmt_size(st.orig_bytes), fmt_size(st.packed_bytes)),
                 Some(out_arch),
             ),
-            Err(e) => (format!("压缩失败：{e}"), None),
+            Err(e) => (format!("{}: {e}", s.msg_pack_err), None),
         };
         let _ = tx.send(WorkerMsg::ActionDone(msg.0, msg.1));
         unsafe { PostMessageW(hwnd_val as HWND, WM_WORKER_DONE, 0, 0); }
@@ -244,13 +245,14 @@ unsafe fn spawn_pack(hwnd: HWND, st: &AppState, inputs: Vec<PathBuf>) {
 }
 
 unsafe fn spawn_extract(hwnd: HWND, st: &AppState, arch: PathBuf, dest: PathBuf) {
-    set_status(st.status, &format!("正在解压到 {} ...", dest.display()));
+    let s = tr();
+    set_status(st.status, &format!("{} {} ...", s.status_extracting, dest.display()));
     let tx = st.tx.clone();
     let hwnd_val = hwnd as isize;
     thread::spawn(move || {
         let res = match archive::extract(&arch, &dest, false, false) {
-            Ok(s) => format!("解压完成：{} 个文件（{}）", s.files, fmt_size(s.orig_bytes)),
-            Err(e) => format!("解压失败：{e}"),
+            Ok(st) => format!("{}: {} {} ({})", s.msg_extract_ok, st.files, s.files_unit, fmt_size(st.orig_bytes)),
+            Err(e) => format!("{}: {e}", s.msg_extract_err),
         };
         let _ = tx.send(WorkerMsg::ActionDone(res, None));
         unsafe { PostMessageW(hwnd_val as HWND, WM_WORKER_DONE, 0, 0); }
@@ -258,18 +260,19 @@ unsafe fn spawn_extract(hwnd: HWND, st: &AppState, arch: PathBuf, dest: PathBuf)
 }
 
 unsafe fn show_popup_menu(hwnd: HWND) {
+    let s = tr();
     let menu = CreatePopupMenu();
     if menu.is_null() { return; }
     let items: &[(u32, usize, &str)] = &[
-        (MF_STRING, ID_BTN_EXTRACT, "解压到... (&E)"),
-        (MF_STRING, ID_CTX_EXTRACT_HERE, "解压到压缩包所在目录 (&H)"),
-        (MF_STRING, ID_BTN_TEST, "测试压缩包 (&T)"),
+        (MF_STRING, ID_BTN_EXTRACT, s.pop_extract_to),
+        (MF_STRING, ID_CTX_EXTRACT_HERE, s.pop_extract_here),
+        (MF_STRING, ID_BTN_TEST, s.pop_test),
         (MF_SEPARATOR, 0, ""),
-        (MF_STRING, ID_BTN_ADD, "添加文件... (&A)"),
-        (MF_STRING, ID_BTN_ADD_DIR, "添加目录... (&D)"),
+        (MF_STRING, ID_BTN_ADD, s.pop_add_files),
+        (MF_STRING, ID_BTN_ADD_DIR, s.pop_add_dir),
         (MF_SEPARATOR, 0, ""),
-        (MF_STRING, ID_BTN_MENU, "注册资源管理器右键菜单"),
-        (MF_STRING, ID_CTX_UNINSTALL_MENU, "卸载资源管理器右键菜单"),
+        (MF_STRING, ID_BTN_MENU, s.pop_reg_menu),
+        (MF_STRING, ID_CTX_UNINSTALL_MENU, s.pop_unreg_menu),
     ];
     for &(flags, id, label) in items {
         let lw = to_wide(label);
@@ -283,6 +286,7 @@ unsafe fn show_popup_menu(hwnd: HWND) {
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let st_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut AppState;
+    let s = tr();
 
     match msg {
         WM_SIZE if !st_ptr.is_null() => {
@@ -309,22 +313,22 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     if !files.is_empty() { spawn_pack(hwnd, st, files); }
                 }
                 ID_BTN_ADD_DIR => {
-                    if let Some(dir) = pick_folder(hwnd, "选择要压缩的文件夹") {
+                    if let Some(dir) = pick_folder(hwnd, s.dlg_pick_pack_dir) {
                         spawn_pack(hwnd, st, vec![dir]);
                     }
                 }
                 ID_BTN_EXTRACT => {
                     let Some(arch) = st.current_archive.clone() else {
-                        set_status(st.status, "请先打开一个归档文件");
+                        set_status(st.status, s.status_open_first);
                         return 0;
                     };
-                    if let Some(dest) = pick_folder(hwnd, "选择解压目标文件夹") {
+                    if let Some(dest) = pick_folder(hwnd, s.dlg_pick_extract_dir) {
                         spawn_extract(hwnd, st, arch, dest);
                     }
                 }
                 ID_CTX_EXTRACT_HERE => {
                     let Some(arch) = st.current_archive.clone() else {
-                        set_status(st.status, "请先打开一个归档文件");
+                        set_status(st.status, s.status_open_first);
                         return 0;
                     };
                     let parent = arch.parent().unwrap_or_else(|| Path::new("."));
@@ -333,16 +337,16 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 }
                 ID_BTN_TEST => {
                     let Some(arch) = st.current_archive.clone() else {
-                        set_status(st.status, "请先打开一个归档文件");
+                        set_status(st.status, s.status_open_first);
                         return 0;
                     };
-                    set_status(st.status, "正在校验归档完整性...");
+                    set_status(st.status, s.status_testing);
                     let tx = st.tx.clone();
                     let hwnd_val = hwnd as isize;
                     thread::spawn(move || {
                         let res = match archive::extract(&arch, Path::new("."), false, true) {
-                            Ok(s) => format!("校验通过：{} 个文件完整无损（{}）", s.files, fmt_size(s.orig_bytes)),
-                            Err(e) => format!("校验失败：{e}"),
+                            Ok(st) => format!("{} ({} {}, {})", s.msg_test_ok, st.files, s.files_unit, fmt_size(st.orig_bytes)),
+                            Err(e) => format!("{}: {e}", s.msg_test_err),
                         };
                         let _ = tx.send(WorkerMsg::ActionDone(res, None));
                         unsafe { PostMessageW(hwnd_val as HWND, WM_WORKER_DONE, 0, 0); }
@@ -350,17 +354,17 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 }
                 ID_BTN_MENU => match win_menu::install_context_menu() {
                     Ok(()) => {
-                        set_status(st.status, "已注册 Windows 资源管理器右键菜单（无需管理员权限）");
-                        msg_box(hwnd, "NewRAR", "已成功注册资源管理器右键菜单！\n在任意文件、目录或压缩包上右键即可看到 NewRAR 菜单。", false);
+                        set_status(st.status, s.status_menu_installed);
+                        msg_box(hwnd, "ZPack", s.msg_menu_ok, false);
                     }
-                    Err(e) => msg_box(hwnd, "NewRAR 错误", &format!("注册失败：{e}"), true),
+                    Err(e) => msg_box(hwnd, s.msg_err_title, &format!("{}: {e}", s.msg_menu_err), true),
                 },
                 ID_CTX_UNINSTALL_MENU => match win_menu::uninstall_context_menu() {
                     Ok(()) => {
-                        set_status(st.status, "已卸载 Windows 资源管理器右键菜单");
-                        msg_box(hwnd, "NewRAR", "已移除资源管理器右键菜单。", false);
+                        set_status(st.status, s.status_menu_removed);
+                        msg_box(hwnd, "ZPack", s.msg_menu_uninst_ok, false);
                     }
-                    Err(e) => msg_box(hwnd, "NewRAR 错误", &format!("卸载失败：{e}"), true),
+                    Err(e) => msg_box(hwnd, s.msg_err_title, &format!("{}: {e}", s.msg_menu_uninst_err), true),
                 },
                 _ => {}
             }
@@ -394,15 +398,15 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                         let tot_o: u64 = entries.iter().map(|e| e.orig_size).sum();
                         let tot_p: u64 = entries.iter().map(|e| e.packed_size).sum();
                         populate_list(st.lv, &entries);
-                        let title = to_wide(&format!("NewRAR - {}", path.display()));
+                        let title = to_wide(&format!("ZPack - {}", path.display()));
                         SetWindowTextW(hwnd, title.as_ptr());
                         set_status(
                             st.status,
-                            &format!("{} 个文件 | 原始 {} | 压缩后 {}", entries.len(), fmt_size(tot_o), fmt_size(tot_p)),
+                            &format!("{} {} | {} {} | {} {}", entries.len(), s.files_unit, s.orig_label, fmt_size(tot_o), s.packed_label, fmt_size(tot_p)),
                         );
                         st.current_archive = Some(path);
                     }
-                    WorkerMsg::Listed(_, Err(e)) => set_status(st.status, &format!("打开失败：{e}")),
+                    WorkerMsg::Listed(_, Err(e)) => set_status(st.status, &format!("{}: {e}", s.msg_open_err)),
                     WorkerMsg::ActionDone(msg, reopen) => {
                         set_status(st.status, &msg);
                         if let Some(p) = reopen { spawn_open(hwnd, st, p); }
@@ -424,6 +428,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
 }
 
 pub fn run(initial: Option<PathBuf>) {
+    let s = tr();
     unsafe {
         CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
         let icc = INITCOMMONCONTROLSEX {
@@ -433,7 +438,7 @@ pub fn run(initial: Option<PathBuf>) {
         InitCommonControlsEx(&icc);
 
         let hinst = GetModuleHandleW(null());
-        let cls_name = to_wide("NewRARMainWnd");
+        let cls_name = to_wide("ZPackMainWnd");
         let wc = WNDCLASSW {
             style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(wnd_proc),
@@ -451,7 +456,7 @@ pub fn run(initial: Option<PathBuf>) {
         };
         RegisterClassW(&wc);
 
-        let title = to_wide("NewRAR - 极速低内存归档管理器");
+        let title = to_wide(s.app_title);
         let hwnd = CreateWindowExW(
             0,
             cls_name.as_ptr(),
@@ -475,12 +480,12 @@ pub fn run(initial: Option<PathBuf>) {
         );
         let btn_cls = to_wide("BUTTON");
         let buttons = [
-            (ID_BTN_OPEN, "打开", 8, 70),
-            (ID_BTN_ADD, "添加文件", 84, 82),
-            (ID_BTN_ADD_DIR, "添加目录", 172, 82),
-            (ID_BTN_EXTRACT, "解压到...", 260, 82),
-            (ID_BTN_TEST, "测试", 348, 64),
-            (ID_BTN_MENU, "注册右键菜单", 530, 108),
+            (ID_BTN_OPEN, s.btn_open, 8, 70),
+            (ID_BTN_ADD, s.btn_add_files, 84, 86),
+            (ID_BTN_ADD_DIR, s.btn_add_dir, 176, 86),
+            (ID_BTN_EXTRACT, s.btn_extract, 268, 86),
+            (ID_BTN_TEST, s.btn_test, 360, 64),
+            (ID_BTN_MENU, s.btn_reg_menu, 540, 114),
         ];
         for (id, label, x, w) in buttons {
             let lw = to_wide(label);
@@ -496,10 +501,10 @@ pub fn run(initial: Option<PathBuf>) {
         let combo = CreateWindowExW(
             0, combo_cls.as_ptr(), null(),
             WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST as u32,
-            420, 9, 102, 140, hwnd, ID_COMBO_FMT as _, hinst, null(),
+            432, 9, 100, 140, hwnd, ID_COMBO_FMT as _, hinst, null(),
         );
         SendMessageW(combo, WM_SETFONT, font as WPARAM, 1);
-        for fmt in ["ZIP", "7Z", "TAR.GZ", "TAR", "NRAR"] {
+        for fmt in ["ZIP", "7Z", "TAR.GZ", "TAR", "ZPK"] {
             let fw = to_wide(fmt);
             SendMessageW(combo, CB_ADDSTRING, 0, fw.as_ptr() as LPARAM);
         }
@@ -520,11 +525,11 @@ pub fn run(initial: Option<PathBuf>) {
             (LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES) as LPARAM,
         );
         let cols = [
-            ("名称", 400, LVCFMT_LEFT),
-            ("原始大小", 100, LVCFMT_RIGHT),
-            ("压缩后", 100, LVCFMT_RIGHT),
-            ("压缩率", 80, LVCFMT_RIGHT),
-            ("CRC32", 95, LVCFMT_LEFT),
+            (s.col_name, 400, LVCFMT_LEFT),
+            (s.col_orig, 100, LVCFMT_RIGHT),
+            (s.col_packed, 100, LVCFMT_RIGHT),
+            (s.col_ratio, 80, LVCFMT_RIGHT),
+            (s.col_crc, 95, LVCFMT_LEFT),
         ];
         for (i, (text, width, fmt)) in cols.iter().enumerate() {
             let mut tw = to_wide(text);
@@ -541,7 +546,7 @@ pub fn run(initial: Option<PathBuf>) {
             WS_CHILD | WS_VISIBLE | SBARS_SIZEGRIP,
             0, 0, 0, 0, hwnd, ID_STATUS as _, hinst, null(),
         );
-        set_status(status, "就绪 | 右键列表可操作或管理资源管理器右键菜单，支持拖入文件/归档");
+        set_status(status, s.status_ready);
 
         let (tx, rx) = mpsc::channel();
         let state = Box::new(AppState { lv, status, combo, current_archive: None, tx, rx });
