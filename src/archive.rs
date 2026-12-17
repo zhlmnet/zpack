@@ -13,15 +13,77 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::zpk::{self, sanitize_rel_path};
 
-const IO_BUF: usize = 65536;
-const PAR_GZ_BLOCK: usize = 256 * 1024;
-const PAR_ZIP_MAX_FILE: u64 = 16 * 1024 * 1024;
+/// Adaptive memory & concurrency budget based on current available system RAM.
+#[derive(Debug, Clone, Copy)]
+pub struct MemBudget {
+    pub threads: usize,
+    pub io_buf: usize,
+    pub par_gz_block: usize,
+    pub par_zip_max_file: u64,
+    pub par_zip_batch: u64,
+    pub zpk_batch: usize,
+}
 
-pub fn worker_threads() -> usize {
-    thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .clamp(1, 16)
+fn avail_phys_bytes() -> u64 {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        let mut ms: MEMORYSTATUSEX = std::mem::zeroed();
+        ms.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        if GlobalMemoryStatusEx(&mut ms) != 0 && ms.ullAvailPhys > 0 {
+            return ms.ullAvailPhys;
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if let Ok(text) = fs::read_to_string("/proc/meminfo") {
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                if let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()) {
+                    return kb * 1024;
+                }
+            }
+        }
+    }
+    4 * 1024 * 1024 * 1024
+}
+
+pub fn mem_budget() -> MemBudget {
+    let cpus = thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    let avail_mb = avail_phys_bytes() / (1024 * 1024);
+    if avail_mb >= 8192 {
+        // Abundant RAM (>= 8 GB free): open up buffers & parallel batches for peak throughput.
+        let threads = cpus.clamp(1, 32);
+        MemBudget {
+            threads,
+            io_buf: 1024 * 1024,
+            par_gz_block: 2 * 1024 * 1024,
+            par_zip_max_file: 128 * 1024 * 1024,
+            par_zip_batch: 512 * 1024 * 1024,
+            zpk_batch: threads * 4,
+        }
+    } else if avail_mb >= 2048 {
+        // Moderate RAM (2–8 GB free): balanced throughput and memory footprint.
+        let threads = cpus.clamp(1, 16);
+        MemBudget {
+            threads,
+            io_buf: 256 * 1024,
+            par_gz_block: 512 * 1024,
+            par_zip_max_file: 32 * 1024 * 1024,
+            par_zip_batch: 128 * 1024 * 1024,
+            zpk_batch: threads * 2,
+        }
+    } else {
+        // Tight RAM (< 2 GB free): conservative buffers & capped concurrency.
+        let threads = cpus.clamp(1, 4);
+        MemBudget {
+            threads,
+            io_buf: 64 * 1024,
+            par_gz_block: 128 * 1024,
+            par_zip_max_file: 4 * 1024 * 1024,
+            par_zip_batch: 16 * 1024 * 1024,
+            zpk_batch: threads,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,7 +182,7 @@ fn write_extracted_file<R: Read + ?Sized>(
     }
     if let Some(p) = out_p.parent() { fs::create_dir_all(p)?; }
     let res = (|| -> io::Result<u64> {
-        let mut w = BufWriter::with_capacity(IO_BUF, File::create(out_p)?);
+        let mut w = BufWriter::with_capacity(buf.len(), File::create(out_p)?);
         let copied = copy_stream(r, &mut w, buf, done, total, name, cb)?;
         w.flush()?;
         Ok(copied)
@@ -177,24 +239,25 @@ fn collect_files(root: &Path, base: &Path, out: &mut Vec<(PathBuf, String, u64)>
     Ok(())
 }
 
-/// Multi-core RFC 1952 concatenated gzip stream writer (pigz-style, bounded RAM).
+/// Multi-core RFC 1952 concatenated gzip stream writer (pigz-style, memory-adaptive).
 struct ParGzWriter<W: Write> {
     inner: W,
     level: Compression,
+    block_size: usize,
     batch: Vec<Vec<u8>>,
     cur: Vec<u8>,
     batch_cap: usize,
 }
 
 impl<W: Write> ParGzWriter<W> {
-    fn new(inner: W, level: Compression) -> Self {
-        let cap = worker_threads();
+    fn new(inner: W, level: Compression, budget: MemBudget) -> Self {
         Self {
             inner,
             level,
-            batch: Vec::with_capacity(cap),
-            cur: Vec::with_capacity(PAR_GZ_BLOCK),
-            batch_cap: cap,
+            block_size: budget.par_gz_block,
+            batch: Vec::with_capacity(budget.threads),
+            cur: Vec::with_capacity(budget.par_gz_block),
+            batch_cap: budget.threads,
         }
     }
 
@@ -248,12 +311,12 @@ impl<W: Write> Write for ParGzWriter<W> {
     fn write(&mut self, mut buf: &[u8]) -> io::Result<usize> {
         let orig_len = buf.len();
         while !buf.is_empty() {
-            let space = PAR_GZ_BLOCK - self.cur.len();
+            let space = self.block_size - self.cur.len();
             let take = space.min(buf.len());
             self.cur.extend_from_slice(&buf[..take]);
             buf = &buf[take..];
-            if self.cur.len() == PAR_GZ_BLOCK {
-                let full = std::mem::replace(&mut self.cur, Vec::with_capacity(PAR_GZ_BLOCK));
+            if self.cur.len() == self.block_size {
+                let full = std::mem::replace(&mut self.cur, Vec::with_capacity(self.block_size));
                 self.batch.push(full);
                 if self.batch.len() >= self.batch_cap {
                     self.flush_batch()?;
@@ -265,7 +328,7 @@ impl<W: Write> Write for ParGzWriter<W> {
 
     fn flush(&mut self) -> io::Result<()> {
         if !self.cur.is_empty() {
-            let blk = std::mem::replace(&mut self.cur, Vec::with_capacity(PAR_GZ_BLOCK));
+            let blk = std::mem::replace(&mut self.cur, Vec::with_capacity(self.block_size));
             self.batch.push(blk);
         }
         self.flush_batch()?;
@@ -274,10 +337,11 @@ impl<W: Write> Write for ParGzWriter<W> {
 }
 
 pub fn list(archive: &Path) -> io::Result<Vec<EntryInfo>> {
+    let io_buf = mem_budget().io_buf;
     match Format::detect(archive)? {
         Format::Zpk => zpk::list(archive),
         Format::Zip => {
-            let mut z = ZipArchive::new(BufReader::with_capacity(IO_BUF, File::open(archive)?))
+            let mut z = ZipArchive::new(BufReader::with_capacity(io_buf, File::open(archive)?))
                 .map_err(io::Error::other)?;
             let mut res = Vec::with_capacity(z.len());
             for i in 0..z.len() {
@@ -292,8 +356,8 @@ pub fn list(archive: &Path) -> io::Result<Vec<EntryInfo>> {
             }
             Ok(res)
         }
-        Format::Tar => list_tar(BufReader::with_capacity(IO_BUF, File::open(archive)?)),
-        Format::TarGz => list_tar(MultiGzDecoder::new(BufReader::with_capacity(IO_BUF, File::open(archive)?))),
+        Format::Tar => list_tar(BufReader::with_capacity(io_buf, File::open(archive)?)),
+        Format::TarGz => list_tar(MultiGzDecoder::new(BufReader::with_capacity(io_buf, File::open(archive)?))),
         Format::SevenZ => {
             let f = File::open(archive)?;
             let len = f.metadata()?.len();
@@ -378,23 +442,25 @@ pub fn extract_with_progress(
     test_only: bool,
     cb: &mut dyn FnMut(u64, u64, &str) -> bool,
 ) -> io::Result<Stats> {
+    let budget = mem_budget();
     match Format::detect(archive)? {
         Format::Zpk => zpk::extract_with_progress(archive, Some(dest), flat, test_only, cb),
-        Format::Zip => extract_zip(archive, dest, flat, test_only, cb),
+        Format::Zip => extract_zip(archive, dest, flat, test_only, budget, cb),
         Format::Tar => {
             let f = File::open(archive)?;
             let total = f.metadata().map(|m| m.len()).unwrap_or(0);
-            extract_tar(BufReader::with_capacity(IO_BUF, f), dest, flat, test_only, total, cb)
+            extract_tar(BufReader::with_capacity(budget.io_buf, f), dest, flat, test_only, total, budget, cb)
         }
         Format::TarGz => extract_tar(
-            MultiGzDecoder::new(BufReader::with_capacity(IO_BUF, File::open(archive)?)),
+            MultiGzDecoder::new(BufReader::with_capacity(budget.io_buf, File::open(archive)?)),
             dest,
             flat,
             test_only,
             0,
+            budget,
             cb,
         ),
-        Format::SevenZ => extract_7z(archive, dest, flat, test_only, cb),
+        Format::SevenZ => extract_7z(archive, dest, flat, test_only, budget, cb),
     }
 }
 
@@ -403,9 +469,10 @@ fn extract_zip(
     dest: &Path,
     flat: bool,
     test_only: bool,
+    budget: MemBudget,
     cb: &mut dyn FnMut(u64, u64, &str) -> bool,
 ) -> io::Result<Stats> {
-    let mut z = ZipArchive::new(BufReader::with_capacity(IO_BUF, File::open(archive)?))
+    let mut z = ZipArchive::new(BufReader::with_capacity(budget.io_buf, File::open(archive)?))
         .map_err(io::Error::other)?;
     let mut indices = Vec::with_capacity(z.len());
     let mut total = 0u64;
@@ -419,11 +486,11 @@ fn extract_zip(
     }
     drop(z);
 
-    let n_threads = worker_threads().min(indices.len().max(1));
+    let n_threads = budget.threads.min(indices.len().max(1));
     if n_threads <= 1 {
-        let mut z = ZipArchive::new(BufReader::with_capacity(IO_BUF, File::open(archive)?))
+        let mut z = ZipArchive::new(BufReader::with_capacity(budget.io_buf, File::open(archive)?))
             .map_err(io::Error::other)?;
-        let mut buf = vec![0u8; IO_BUF];
+        let mut buf = vec![0u8; budget.io_buf];
         let mut st = Stats::default();
         let mut done = 0u64;
         for i in indices {
@@ -455,7 +522,7 @@ fn extract_zip(
         for _ in 0..n_threads {
             s.spawn(|| {
                 let mut z = match File::open(archive)
-                    .and_then(|f| ZipArchive::new(BufReader::with_capacity(IO_BUF, f)).map_err(io::Error::other))
+                    .and_then(|f| ZipArchive::new(BufReader::with_capacity(budget.io_buf, f)).map_err(io::Error::other))
                 {
                     Ok(z) => z,
                     Err(e) => {
@@ -466,7 +533,7 @@ fn extract_zip(
                         return;
                     }
                 };
-                let mut buf = vec![0u8; IO_BUF];
+                let mut buf = vec![0u8; budget.io_buf];
                 loop {
                     if cancelled.load(Ordering::Relaxed) { break; }
                     let pos = next_idx.fetch_add(1, Ordering::Relaxed);
@@ -544,10 +611,11 @@ fn extract_tar<R: Read>(
     flat: bool,
     test_only: bool,
     total: u64,
+    budget: MemBudget,
     cb: &mut dyn FnMut(u64, u64, &str) -> bool,
 ) -> io::Result<Stats> {
     let mut ar = tar::Archive::new(r);
-    let mut buf = vec![0u8; IO_BUF];
+    let mut buf = vec![0u8; budget.io_buf];
     let mut st = Stats::default();
     let mut done = 0u64;
     for entry in ar.entries()? {
@@ -571,6 +639,7 @@ fn extract_7z(
     dest: &Path,
     flat: bool,
     test_only: bool,
+    budget: MemBudget,
     cb: &mut dyn FnMut(u64, u64, &str) -> bool,
 ) -> io::Result<Stats> {
     let f = File::open(archive)?;
@@ -578,7 +647,7 @@ fn extract_7z(
     let mut r = sevenz_rust::SevenZReader::new(f, len, sevenz_rust::Password::empty())
         .map_err(io::Error::other)?;
     let total: u64 = r.archive().files.iter().filter(|e| !e.is_directory).map(|e| e.size).sum();
-    let mut buf = vec![0u8; IO_BUF];
+    let mut buf = vec![0u8; budget.io_buf];
     let mut st = Stats::default();
     let mut done = 0u64;
     r.for_each_entries(|entry, reader| {
@@ -613,14 +682,15 @@ pub fn compress_with_progress(
     store_only: bool,
     cb: &mut dyn FnMut(u64, u64, &str) -> bool,
 ) -> io::Result<Stats> {
+    let budget = mem_budget();
     let fmt = Format::from_path(archive).unwrap_or(Format::Zip);
     let res = match fmt {
         Format::Zpk => zpk::compress_with_progress(archive, inputs, !store_only, cb),
-        Format::Zip => compress_zip(archive, inputs, store_only, cb),
-        Format::Tar => compress_tar(BufWriter::with_capacity(IO_BUF, File::create(archive)?), inputs, archive, cb),
+        Format::Zip => compress_zip(archive, inputs, store_only, budget, cb),
+        Format::Tar => compress_tar(BufWriter::with_capacity(budget.io_buf, File::create(archive)?), inputs, archive, cb),
         Format::TarGz => {
             let lvl = if store_only { Compression::none() } else { Compression::fast() };
-            let par = ParGzWriter::new(BufWriter::with_capacity(IO_BUF, File::create(archive)?), lvl);
+            let par = ParGzWriter::new(BufWriter::with_capacity(budget.io_buf, File::create(archive)?), lvl, budget);
             compress_tar_gz(par, inputs, archive, cb)
         }
         Format::SevenZ => compress_7z(archive, inputs, cb),
@@ -635,6 +705,7 @@ fn compress_zip(
     archive: &Path,
     inputs: &[PathBuf],
     store_only: bool,
+    budget: MemBudget,
     cb: &mut dyn FnMut(u64, u64, &str) -> bool,
 ) -> io::Result<Stats> {
     let mut files = Vec::new();
@@ -643,45 +714,44 @@ fn compress_zip(
         collect_files(inp, base, &mut files)?;
     }
     let total: u64 = files.iter().map(|f| f.2).sum();
-    let mut zw = ZipWriter::new(BufWriter::with_capacity(IO_BUF, File::create(archive)?));
+    let mut zw = ZipWriter::new(BufWriter::with_capacity(budget.io_buf, File::create(archive)?));
     let opts = SimpleFileOptions::default().compression_method(if store_only {
         CompressionMethod::Stored
     } else {
         CompressionMethod::Deflated
     });
-    let mut buf = vec![0u8; IO_BUF];
+    let mut buf = vec![0u8; budget.io_buf];
     let mut st = Stats::default();
     let mut done = 0u64;
-    let n_threads = worker_threads();
 
     let mut i = 0;
     while i < files.len() {
         if !cb(done, total, &files[i].1) {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
         }
-        // Batch small/medium files for parallel DEFLATE compression (bounded RAM).
-        if !store_only && n_threads > 1 && files[i].2 <= PAR_ZIP_MAX_FILE {
+        if !store_only && budget.threads > 1 && files[i].2 <= budget.par_zip_max_file {
             let mut batch_end = i;
             let mut batch_bytes = 0u64;
             while batch_end < files.len()
-                && batch_end - i < n_threads
-                && files[batch_end].2 <= PAR_ZIP_MAX_FILE
-                && (batch_end == i || batch_bytes + files[batch_end].2 <= PAR_ZIP_MAX_FILE * 2)
+                && batch_end - i < budget.threads
+                && files[batch_end].2 <= budget.par_zip_max_file
+                && (batch_end == i || batch_bytes + files[batch_end].2 <= budget.par_zip_batch)
             {
                 batch_bytes += files[batch_end].2;
                 batch_end += 1;
             }
             if batch_end - i > 1 {
                 let slice = &files[i..batch_end];
+                let io_buf = budget.io_buf;
                 let packed_batch: Vec<io::Result<(Vec<u8>, u64, String)>> = thread::scope(|s| {
                     let handles: Vec<_> = slice
                         .iter()
                         .map(|(disk, name, len)| {
                             s.spawn(move || {
-                                let mut mem = ZipWriter::new(Cursor::new(Vec::with_capacity((*len as usize).min(262144))));
+                                let mut mem = ZipWriter::new(Cursor::new(Vec::with_capacity((*len as usize).min(io_buf))));
                                 mem.start_file(name, opts).map_err(io::Error::other)?;
-                                let mut r = BufReader::with_capacity(IO_BUF, File::open(disk)?);
-                                let mut lbuf = vec![0u8; IO_BUF];
+                                let mut r = BufReader::with_capacity(io_buf, File::open(disk)?);
+                                let mut lbuf = vec![0u8; io_buf];
                                 let mut orig = 0u64;
                                 loop {
                                     let n = r.read(&mut lbuf)?;
@@ -716,7 +786,7 @@ fn compress_zip(
 
         let (ref disk, ref name, _) = files[i];
         zw.start_file(name, opts).map_err(io::Error::other)?;
-        let mut r = BufReader::with_capacity(IO_BUF, File::open(disk)?);
+        let mut r = BufReader::with_capacity(budget.io_buf, File::open(disk)?);
         st.orig_bytes += copy_stream(&mut r, &mut zw, &mut buf, &mut done, total, name, cb)?;
         st.files += 1;
         i += 1;

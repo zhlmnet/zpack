@@ -3,7 +3,7 @@ use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::thread;
 
-use crate::archive::{worker_threads, EntryInfo, Stats};
+use crate::archive::{mem_budget, EntryInfo, Stats};
 
 pub const MAGIC: &[u8; 5] = b"ZPK\x01\x01";
 const CHUNK_SIZE: usize = 65536;
@@ -206,7 +206,8 @@ fn pack_one<W: Write>(
     w.write_all(&(nb.len() as u16).to_le_bytes())?;
     w.write_all(nb)?;
 
-    let batch_cap = if compress { worker_threads() } else { 1 };
+    let budget = mem_budget();
+    let batch_cap = if compress { budget.zpk_batch } else { 1 };
     let (mut orig, mut packed, mut crc) = (0u64, 0u64, 0u32);
     let mut raw_batch: Vec<Vec<u8>> = Vec::with_capacity(batch_cap);
 
@@ -229,25 +230,30 @@ fn pack_one<W: Write>(
         }
         if raw_batch.is_empty() { break; }
 
-        let encoded: Vec<(u8, Vec<u8>)> = if compress && raw_batch.len() > 1 {
+        let encoded: Vec<(u8, Vec<u8>)> = if compress && raw_batch.len() > 1 && budget.threads > 1 {
+            let per_worker = raw_batch.len().div_ceil(budget.threads);
             thread::scope(|s| {
                 let handles: Vec<_> = raw_batch
-                    .iter()
-                    .map(|raw| {
+                    .chunks(per_worker)
+                    .map(|slice| {
                         s.spawn(move || {
                             let mut comp = vec![0u8; CHUNK_SIZE];
                             let mut ht = vec![0u16; HASH_SIZE].into_boxed_slice();
                             let ht_arr: &mut [u16; HASH_SIZE] = (&mut *ht).try_into().unwrap();
-                            if let Some(clen) = lz_compress(raw, &mut comp, ht_arr) {
-                                comp.truncate(clen);
-                                (1u8, comp)
-                            } else {
-                                (0u8, Vec::new())
-                            }
+                            slice
+                                .iter()
+                                .map(|raw| {
+                                    if let Some(clen) = lz_compress(raw, &mut comp, ht_arr) {
+                                        (1u8, comp[..clen].to_vec())
+                                    } else {
+                                        (0u8, Vec::new())
+                                    }
+                                })
+                                .collect::<Vec<_>>()
                         })
                     })
                     .collect();
-                handles.into_iter().map(|h| h.join().unwrap()).collect()
+                handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
             })
         } else {
             let mut comp = vec![0u8; CHUNK_SIZE];
@@ -339,8 +345,9 @@ pub fn compress_with_progress(
 ) -> io::Result<Stats> {
     let mut total = 0u64;
     for inp in inputs { let _ = calc_total(inp, &mut total); }
+    let io_buf = mem_budget().io_buf;
     let res = (|| -> io::Result<Stats> {
-        let mut w = BufWriter::with_capacity(CHUNK_SIZE, File::create(archive)?);
+        let mut w = BufWriter::with_capacity(io_buf, File::create(archive)?);
         w.write_all(MAGIC)?;
         let mut st = Stats::default();
         let mut done = 0u64;
@@ -396,14 +403,15 @@ pub fn extract_with_progress(
     test_only: bool,
     cb: &mut dyn FnMut(u64, u64, &str) -> bool,
 ) -> io::Result<Stats> {
+    let budget = mem_budget();
     let f = File::open(archive)?;
     let total = f.metadata().map(|m| m.len()).unwrap_or(0);
-    let mut r = BufReader::with_capacity(CHUNK_SIZE, f);
+    let mut r = BufReader::with_capacity(budget.io_buf, f);
     verify_magic(&mut r)?;
     let mut name_buf = Vec::with_capacity(256);
     let base_dir = dest.unwrap_or_else(|| Path::new("."));
     let mut st = Stats::default();
-    let batch_cap = worker_threads();
+    let batch_cap = budget.zpk_batch;
 
     loop {
         let tag = read_u8(&mut r)?;
@@ -430,7 +438,7 @@ pub fn extract_with_progress(
             Some(p)
         };
         let mut out_file = match &out_path {
-            Some(p) => Some(BufWriter::with_capacity(CHUNK_SIZE, File::create(p)?)),
+            Some(p) => Some(BufWriter::with_capacity(budget.io_buf, File::create(p)?)),
             None => None,
         };
 
@@ -464,24 +472,30 @@ pub fn extract_with_progress(
                 }
                 if batch.is_empty() { break; }
 
-                let decoded: Vec<io::Result<(Vec<u8>, u64)>> = if batch.len() > 1 {
+                let decoded: Vec<io::Result<(Vec<u8>, u64)>> = if batch.len() > 1 && budget.threads > 1 {
+                    let per_worker = batch.len().div_ceil(budget.threads);
                     thread::scope(|s| {
                         let handles: Vec<_> = batch
-                            .iter()
-                            .map(|(raw_len, flag, comp)| {
+                            .chunks(per_worker)
+                            .map(|slice| {
                                 s.spawn(move || {
-                                    let clen = comp.len() as u64;
-                                    if *flag == 0 {
-                                        Ok((comp.clone(), clen))
-                                    } else {
-                                        let mut out = vec![0u8; *raw_len];
-                                        lz_decompress(comp, &mut out)?;
-                                        Ok((out, clen))
-                                    }
+                                    slice
+                                        .iter()
+                                        .map(|(raw_len, flag, comp)| {
+                                            let clen = comp.len() as u64;
+                                            if *flag == 0 {
+                                                Ok((comp.clone(), clen))
+                                            } else {
+                                                let mut out = vec![0u8; *raw_len];
+                                                lz_decompress(comp, &mut out)?;
+                                                Ok((out, clen))
+                                            }
+                                        })
+                                        .collect::<Vec<_>>()
                                 })
                             })
                             .collect();
-                        handles.into_iter().map(|h| h.join().unwrap()).collect()
+                        handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
                     })
                 } else {
                     batch
