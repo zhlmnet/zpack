@@ -42,6 +42,10 @@ fn main() {
             let _ = win_menu::uninstall_context_menu();
             return;
         }
+        if args[0] == "--uninstall" {
+            win_menu::uninstall_app();
+            return;
+        }
         if args[0].starts_with("--ctx-") && args.len() >= 2 {
             win_menu::handle_ctx_action(&args[0], Path::new(&args[1]));
             return;
